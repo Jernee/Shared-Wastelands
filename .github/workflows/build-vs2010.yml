@@ -74,6 +74,14 @@ jobs:
           if (!(Test-Path 'C:\tools\vc2010\VC\bin\amd64\cl.exe')) { throw 'junction VC failed' }
           if (!(Test-Path 'C:\tools\vc2010\SDK\Include\Windows.h')) { throw 'junction SDK failed' }
           if (!(Test-Path 'C:\tools\vc2010\SDK\Lib\x64')) { throw 'SDK Lib\x64 missing' }
+          # The VS2010 tools need the VS2010 CRT, which the SDK normally puts in System32.
+          foreach ($dll in @('msvcr100.dll','msvcp100.dll')) {
+            $found = Get-ChildItem 'C:\tools\vc2010\extract' -Recurse -Filter $dll | Select-Object -First 1
+            if ($found) {
+              Copy-Item $found.FullName 'C:\tools\vc2010\VC\bin\amd64\' -Force
+              Write-Host "copied $dll from $($found.FullName)"
+            } else { Write-Host "WARNING: $dll not found in the SDK extraction" }
+          }
 
       - name: Download Boost 1.60 headers
         if: steps.cache.outputs.cache-hit != 'true'
