@@ -103,10 +103,14 @@ rem Owner decision 1204: --stamp skips the proof (one SKIPPED line) when no file
 rem executable (its size and time) changed since its last PASS in this tree; the stamp is written only after a PASS and is
 rem not committed (obj\ is in .gitignore). A missing or different stamp runs the proof as before.
 echo [STEP] signature proof %time%
-python "%~dp0..\..\tools\prove_signatures.py" --stamp "%~dp0obj\signatures.proved"
-if errorlevel 1 (
-    echo BUILD FAILED ^(signatures do not reproduce both Steam tables - see PROOF above^)
-    exit /b 1
+if defined SW_SKIP_SIGPROOF (
+    echo signature proof: SKIPPED ^(SW_SKIP_SIGPROOF - no game executable in this tree^)
+) else (
+    python "%~dp0..\..\tools\prove_signatures.py" --stamp "%~dp0obj\signatures.proved"
+    if errorlevel 1 (
+        echo BUILD FAILED ^(signatures do not reproduce both Steam tables - see PROOF above^)
+        exit /b 1
+    )
 )
 
 rem --- Step 1b3: NO ENGINE ADDRESS WRITTEN INTO THE CODE (stage 7/9, 2026-09-29) ---------------------------------
