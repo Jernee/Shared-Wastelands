@@ -68,8 +68,14 @@ jobs:
           if (!$cl) { throw 'VS2010 cl.exe not found in the extracted MSIs' }
           $vcRoot = $cl.Directory.Parent.Parent.FullName
           # SDK 7.1 headers are flat in Include (no um/ subfolder).
+          # Prefer the SDK 7.1 payload; Express also ships a partial v7.0A SDK without Lib\x64.
           $win = Get-ChildItem 'C:\tools\vc2010\extract' -Recurse -Filter windows.h |
-            Where-Object { $_.Directory.Name -eq 'Include' } | Select-Object -First 1
+            Where-Object { $_.Directory.Name -eq 'Include' -and $_.FullName -match '\\WinSDKBuild_amd64\\' } |
+            Select-Object -First 1
+          if (!$win) {
+            $win = Get-ChildItem 'C:\tools\vc2010\extract' -Recurse -Filter windows.h |
+              Where-Object { $_.Directory.Name -eq 'Include' } | Select-Object -First 1
+          }
           if (!$win) { throw 'SDK Include\Windows.h not found' }
           $sdkRoot = $win.Directory.Parent.FullName
           Write-Host "VC=$vcRoot"
