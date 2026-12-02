@@ -158,6 +158,7 @@ jobs:
       - name: Build
         shell: cmd
         run: |
+          if not exist build mkdir build
           set COOP_BOOST=%GITHUB_WORKSPACE%\reference\boost_1_60_0
           call src\coop-plugin\build.bat
           if errorlevel 1 exit /b 1
