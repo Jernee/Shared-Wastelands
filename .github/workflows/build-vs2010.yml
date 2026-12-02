@@ -139,6 +139,18 @@ jobs:
             Expand-Archive -Path boost.zip -DestinationPath reference -Force
           }
 
+      - name: Build Boost.Thread and its dependencies with VS2010
+        shell: cmd
+        run: |
+          cd reference\boost_1_60_0
+          call ..\..\tools\vc2010-env.bat
+          if not exist b2.exe call bootstrap.bat vc10
+          if errorlevel 1 exit /b 1
+          if not exist stage\lib\libboost_thread-vc100-mt-1_60.lib (
+            b2 -j2 --with-thread --with-system --with-chrono --with-date_time --with-atomic link=static runtime-link=shared threading=multi address-model=64 variant=release --stagedir=stage
+            if errorlevel 1 exit /b 1
+          )
+
       - name: Make a stub MyGUIEngine_x64.dll for the import gate
         shell: cmd
         run: |
