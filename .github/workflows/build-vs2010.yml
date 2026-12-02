@@ -48,11 +48,11 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $iso = 'vs2010express.iso'
           if (!(Test-Path $iso)) {
-            curl.exe -L --fail --retry 3 -o $iso 'https://archive.org/download/vs-2010-express-1/VS2010Express1.iso'
+            curl.exe -L --fail --retry 3 -o $iso 'https://archive.org/download/visual_studio_2010_express/en_visual_studio_2010_vc_express_x86_dvd_75fbb2e1.iso'
             if ($LASTEXITCODE -ne 0) { throw "VS2010 Express ISO download failed: $LASTEXITCODE" }
           }
-          & 'C:\Program Files\7-Zip\7z.exe' x $iso -ovs2010express 'VCExpress/Ixpvc.exe' -y | Out-Null
-          & 'C:\Program Files\7-Zip\7z.exe' x 'vs2010express\VCExpress\Ixpvc.exe' -ovs2010express\x -y | Out-Null
+          & 'C:\Program Files\7-Zip\7z.exe' x $iso -ovs2010express 'Ixpvc.exe' -y | Out-Null
+          & 'C:\Program Files\7-Zip\7z.exe' x 'vs2010express\Ixpvc.exe' -ovs2010express\x -y | Out-Null
           $target = 'C:\tools\vc2010\extract\vcexpress'
           New-Item -ItemType Directory -Force $target | Out-Null
           $p = Start-Process msiexec.exe -ArgumentList "/a `"vs2010express\x\vs_setup.msi`" /qn TARGETDIR=`"$target`" ADDLOCAL=ALL" -Wait -PassThru
