@@ -119,6 +119,14 @@ jobs:
             Copy-Item (Join-Path $expVc 'lib\amd64\*') 'C:\tools\vc2010\VC\lib\amd64' -Force
           }
           Write-Host "headers copied from $expInc"
+          # Use the Express VC as the whole toolchain when it has the x64 compiler:
+          # the SDK's cl.exe expects c1xx.dll, which only the full VC payload ships.
+          if (Test-Path (Join-Path $expVc 'bin\amd64\cl.exe')) {
+            cmd /c rmdir 'C:\tools\vc2010\VC'
+            cmd /c mklink /J 'C:\tools\vc2010\VC' "$expVc" | Out-Null
+            Write-Host "VC -> $expVc"
+          }
+          if (!(Test-Path 'C:\tools\vc2010\VC\bin\amd64\c1xx.dll')) { throw 'c1xx.dll missing after VC switch' }
 
       - name: Download Boost 1.60 headers
         if: steps.cache.outputs.cache-hit != 'true'
