@@ -20,7 +20,7 @@ Open Command Prompt and run:
 
 ```bat
 dir "C:\Program Files (x86)\Microsoft Visual Studio 10.0\VC\bin\amd64\cl.exe"
-dir "C:\Program Files (x86)\Microsoft SDKs\Windows\v7.1\Include\um\windows.h"
+dir "C:\Program Files (x86)\Microsoft SDKs\Windows\v7.1\Include\Windows.h"
 ```
 
 If the first is missing, install **Visual Studio 2010 SP1** (Express for C++ is enough; Professional/Ultimate also work).
@@ -48,7 +48,7 @@ Check both:
 
 ```bat
 dir C:\tools\vc2010\VC\bin\amd64\cl.exe
-dir C:\tools\vc2010\SDK\Include\um\windows.h
+dir C:\tools\vc2010\SDK\Include\Windows.h
 ```
 
 Both must exist. If `bin\amd64\cl.exe` is still missing, the VS2010 install did not include the x64 compiler; install Windows SDK 7.1 and point `C:\tools\vc2010\VC` at the SDK's `Microsoft Visual Studio 10.0\VC` folder instead.
