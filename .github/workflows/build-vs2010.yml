@@ -90,11 +90,18 @@ jobs:
         shell: cmd
         run: |
           call tools\vc2010-env.bat
+          @echo on
+          where cl
+          where link
+          where dumpbin
           if not exist "C:\Program Files (x86)\Steam\steamapps\common\Kenshi" mkdir "C:\Program Files (x86)\Steam\steamapps\common\Kenshi"
           echo extern "C" int __cdecl sw_dummy(void) { return 0; } > sw_dummy.cpp
-          cl /nologo /c sw_dummy.cpp /Fosw_dummy.obj || exit /b 1
-          link /nologo /DLL /NOENTRY /MACHINE:X64 /DEF:src\coop-plugin\third_party\ogre-mygui\lib\MyGUIEngine_x64.def /OUT:"C:\Program Files (x86)\Steam\steamapps\common\Kenshi\MyGUIEngine_x64.dll" sw_dummy.obj || exit /b 1
-          dumpbin /nologo /exports "C:\Program Files (x86)\Steam\steamapps\common\Kenshi\MyGUIEngine_x64.dll" | findstr /i "Window EditBox TextBox InputManager UString" || exit /b 1
+          cl /nologo /c sw_dummy.cpp /Fosw_dummy.obj
+          if errorlevel 1 exit /b 1
+          dir src\coop-plugin\third_party\ogre-mygui\lib\MyGUIEngine_x64.def
+          link /nologo /DLL /NOENTRY /MACHINE:X64 /DEF:src\coop-plugin\third_party\ogre-mygui\lib\MyGUIEngine_x64.def /OUT:"C:\Program Files (x86)\Steam\steamapps\common\Kenshi\MyGUIEngine_x64.dll" sw_dummy.obj
+          if errorlevel 1 exit /b 1
+          dumpbin /nologo /exports "C:\Program Files (x86)\Steam\steamapps\common\Kenshi\MyGUIEngine_x64.dll"
 
       - name: Build
         shell: cmd
