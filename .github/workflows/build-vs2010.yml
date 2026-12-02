@@ -19,7 +19,7 @@ jobs:
           path: |
             C:\tools\vc2010
             reference\boost_1_60_0
-          key: vs2010-sdk71-boost160-v5
+          key: vs2010-sdk71-boost160-v6
 
       - name: Download and extract Windows SDK 7.1 (VS2010 compiler)
         if: steps.cache.outputs.cache-hit != 'true'
@@ -41,6 +41,23 @@ jobs:
             Write-Host "$($m.Name) exit $($p.ExitCode)"
           }
 
+      - name: Download and extract VS2010 Express C++ headers
+        if: steps.cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $iso = 'vs2010express.iso'
+          if (!(Test-Path $iso)) {
+            curl.exe -L --fail --retry 3 -o $iso 'https://archive.org/download/vs-2010-express-1/VS2010Express1.iso'
+            if ($LASTEXITCODE -ne 0) { throw "VS2010 Express ISO download failed: $LASTEXITCODE" }
+          }
+          & 'C:\Program Files\7-Zip\7z.exe' x $iso -ovs2010express 'VCExpress/Ixpvc.exe' -y | Out-Null
+          & 'C:\Program Files\7-Zip\7z.exe' x 'vs2010express\VCExpress\Ixpvc.exe' -ovs2010express\x -y | Out-Null
+          $target = 'C:\tools\vc2010\extract\vcexpress'
+          New-Item -ItemType Directory -Force $target | Out-Null
+          $p = Start-Process msiexec.exe -ArgumentList "/a `"vs2010express\x\vs_setup.msi`" /qn TARGETDIR=`"$target`" ADDLOCAL=ALL" -Wait -PassThru
+          Write-Host "vs_setup.msi exit $($p.ExitCode)"
+          if ($p.ExitCode -ne 0) { throw "vs_setup.msi admin install failed: $($p.ExitCode)" }
       - name: Locate the VS2010 toolchain
         shell: pwsh
         run: |
@@ -82,6 +99,20 @@ jobs:
               Write-Host "copied $dll from $($found.FullName)"
             } else { Write-Host "WARNING: $dll not found in the SDK extraction" }
           }
+          # The Windows SDK ships the compiler but not the C++ standard library headers/libs.
+          # They come from the VS2010 Express C++ payload, extracted above.
+          $cstddef = Get-ChildItem 'C:\tools\vc2010\extract\vcexpress' -Recurse -Filter cstddef |
+            Where-Object { $_.Directory.Name -eq 'include' } | Select-Object -First 1
+          if (!$cstddef) { throw 'VS2010 Express C++ include\cstddef not found' }
+          $expInc = $cstddef.Directory.FullName
+          $expVc = Split-Path $expInc -Parent
+          New-Item -ItemType Directory -Force 'C:\tools\vc2010\VC\include' | Out-Null
+          Copy-Item (Join-Path $expInc '*') 'C:\tools\vc2010\VC\include' -Recurse -Force
+          if (Test-Path (Join-Path $expVc 'lib\amd64')) {
+            New-Item -ItemType Directory -Force 'C:\tools\vc2010\VC\lib\amd64' | Out-Null
+            Copy-Item (Join-Path $expVc 'lib\amd64\*') 'C:\tools\vc2010\VC\lib\amd64' -Force
+          }
+          Write-Host "headers copied from $expInc"
 
       - name: Download Boost 1.60 headers
         if: steps.cache.outputs.cache-hit != 'true'
