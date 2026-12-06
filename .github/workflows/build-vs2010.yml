@@ -183,7 +183,7 @@ jobs:
       - name: Upload DLLs
         uses: actions/upload-artifact@v4
         with:
-          name: shared-wastelands-hg1
+          name: shared-wastelands-inventory
           path: |
             src/coop-plugin/SharedWastelands.dll
             src/coop-plugin/SharedWastelands.map
