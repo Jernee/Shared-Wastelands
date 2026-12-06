@@ -11637,9 +11637,8 @@ void ApplyRemoteCombatMode(unsigned int uid, bool on, unsigned int targetUid)
         // and releases instead.
         CombatWatch* ow = CombatWatchFor(uid);
         const bool windowOpenNow = (ow != 0 && ow->nativeOn != 0);
-        const bool playerCharCopy = (IsUidPlayerCharAnyThread(uid) == 1);   /* HG-1: only a player-character copy may free-run */
         bool earlyOrdered = false;
-        if (g_combatOrders && !windowOpenNow && playerCharCopy)
+        if (g_combatOrders && !windowOpenNow)
         {
             earlyOrdered = InjectAttackOrder(c, target, 5);
             if (earlyOrdered) ++g_cmOrders; else ++g_cmOrderFailed;
@@ -11929,11 +11928,7 @@ void ApplyRemoteCombatMode(unsigned int uid, bool on, unsigned int targetUid)
         }
         // H015 / P059 - OPEN THE NATIVE WINDOW. Order FIRST, gate SECOND: the first free decision
         // pass must find the authority's order waiting, or it chooses for itself (T071's failure).
-        // HG-1 (large-group hotfix): an NPC copy never opens a window. It stays gated and is driven
-        // to its owner's position; its swings are played by SWING. This removes the free-running
-        // clone that slides to the player and teleports into melee range. A/B: make the condition
-        // `g_nativeCombat` again to restore the old behaviour for NPCs.
-        if (g_nativeCombat && playerCharCopy)
+        if (g_nativeCombat)
         {
             CombatWatch* w = CombatWatchFor(uid);
             if (w == 0) ++g_ncOpenNoWatch;
