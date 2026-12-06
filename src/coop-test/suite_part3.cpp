@@ -2166,6 +2166,170 @@ void t_inv2b_direct_writes()
     if (coopinv::ConsumePartial(q1, 0, 2, &after) != -1) Fail("research: nothing fetched - nothing lowered");
     if (coopinv::ConsumePartial(q1, 1, 0, &after) != -1) Fail("research: need 0 - nothing lowered");
 }
+/* 0.4.6 fix (base storage desync): the hand-back merge keeps this game's box - an Arrange's cells, an item put in before the
+   baseline was read, an item taken out to a character - and the holder's answer only fills in around it. HandbackMerge: a trusted
+   baseline (the safety net's own); HandbackMergeHeld: a fresh one (read off the live box at the ask), counted by the held moves. */
+coopinv::HeldMove InvHeld(int op, const char* sec, int x, int y, const char* sid, int qty, int qtyBefore)
+{
+    coopinv::HeldMove m; m.op = op; m.section = sec; m.x = x; m.y = y; m.sid = sid; m.qty = qty; m.qtyBefore = qtyBefore;
+    return m;
+}
+int InvMergeRowsOf(const std::vector<coopinv::MergeRow>& out, const std::vector<coopinv::Slot>& h, const std::vector<coopinv::Slot>& n,
+                   const char* sid, long long* units)
+{
+    int rows = 0; *units = 0;
+    for (size_t r = 0; r < out.size(); ++r)
+    {
+        const coopinv::Slot& s = (out[r].from == 1) ? n[out[r].index] : h[out[r].index];
+        if (s.sid == sid) { ++rows; *units += out[r].qty; }
+    }
+    return rows;
+}
+void t_inv046_handback_merge()
+{
+    std::vector<coopinv::Slot> h, b, n;
+    std::vector<coopinv::HeldMove> held;
+    std::vector<coopinv::MergeRow> out;
+    long long u = 0;
+    {   /* 1. Arrange only: same counts, other cells - this game's cell stands, no snap back (trusted and fresh) */
+        h.clear(); b.clear(); n.clear(); held.clear();
+        h.push_back(InvSlot("main", 0, 0, "Dried Meat", 5, 1.0f));
+        b = h;
+        n.push_back(InvSlot("main", 1, 0, "Dried Meat", 5, 1.0f));
+        if (coopinv::HandbackMerge(h, b, n, &out) != 1 || out.size() != 1 || out[0].from != 1 || n[out[0].index].x != 1 || out[0].qty != 5)
+            Fail("arrange (trusted): the local cell must survive, not a plain swap of the holder's rows");
+        if (coopinv::HandbackMergeHeld(h, n, held, &out) != 1 || out.size() != 1 || out[0].from != 1 || n[out[0].index].x != 1 || out[0].qty != 5)
+            Fail("arrange (fresh): the local cell must survive, not a plain swap of the holder's rows");
+        /* an Arrange the drain rang as remove + add: the same */
+        held.push_back(InvHeld(coopinv::kOpRemove, "main", 0, 0, "Dried Meat", 5, 0));
+        held.push_back(InvHeld(coopinv::kOpAdd, "main", 1, 0, "Dried Meat", 5, 0));
+        if (coopinv::HandbackMergeHeld(h, n, held, &out) != 1 || out.size() != 1 || out[0].from != 1 || n[out[0].index].x != 1 || out[0].qty != 5)
+            Fail("arrange (fresh, rung as remove + add): the local cell must survive with the count unchanged");
+    }
+    {   /* 2. Add before the baseline: the holder has no pack, the fresh baseline already read it, the add was held - it stays */
+        h.clear(); b.clear(); n.clear(); held.clear();
+        h.push_back(InvSlot("main", 0, 0, "Dried Meat", 5, 1.0f));
+        b = h; b.push_back(InvSlot("main", 2, 0, "Pack", 1, 1.0f));
+        n = b;
+        held.push_back(InvHeld(coopinv::kOpAdd, "main", 2, 0, "Pack", 1, 0));
+        if (coopinv::HandbackMergeHeld(h, n, held, &out) != 1 || InvMergeRowsOf(out, h, n, "Pack", &u) != 1 || u != 1
+            || InvMergeRowsOf(out, h, n, "Dried Meat", &u) != 1 || u != 5)
+            Fail("add before baseline (fresh): the pack must survive and the meat must not be doubled");
+        /* the old reading of the same input: zero count difference, the holder's rows as they are - the bug */
+        if (coopinv::HandbackMerge(h, b, n, &out) != 0)
+            Fail("add before baseline: counted against the fresh baseline it reads as no difference (why the fresh merge exists)");
+        /* a stale copy: a row the holder has not, with no move of this game's behind it, is the holder's removal - it goes */
+        held.clear();
+        if (coopinv::HandbackMergeHeld(h, n, held, &out) != 0 || InvMergeRowsOf(out, h, n, "Pack", &u) != 0)
+            Fail("stale copy (fresh): a row with no held move behind it must not survive over the holder's answer");
+    }
+    {   /* 3. Add after the baseline (trusted): the pack survives */
+        h.clear(); b.clear(); n.clear(); held.clear();
+        h.push_back(InvSlot("main", 0, 0, "Dried Meat", 5, 1.0f));
+        b = h; n = h; n.push_back(InvSlot("main", 2, 0, "Pack", 1, 1.0f));
+        if (coopinv::HandbackMerge(h, b, n, &out) != 1 || InvMergeRowsOf(out, h, n, "Pack", &u) != 1 || u != 1)
+            Fail("add after baseline (trusted): the pack must survive");
+        held.push_back(InvHeld(coopinv::kOpAdd, "main", 2, 0, "Pack", 1, 0));
+        if (coopinv::HandbackMergeHeld(h, n, held, &out) != 1 || InvMergeRowsOf(out, h, n, "Pack", &u) != 1 || u != 1)
+            Fail("add after baseline (fresh): the pack must survive");
+    }
+    {   /* 4. Holder-only item: the kit this game lacks arrives, beside an Arrange that stands */
+        h.clear(); b.clear(); n.clear(); held.clear();
+        h.push_back(InvSlot("main", 0, 0, "Dried Meat", 5, 1.0f));
+        h.push_back(InvSlot("main", 1, 0, "First Aid Kit", 1, 40.0f));
+        b.push_back(InvSlot("main", 0, 0, "Dried Meat", 5, 1.0f));
+        n.push_back(InvSlot("main", 2, 0, "Dried Meat", 5, 1.0f));
+        if (coopinv::HandbackMerge(h, b, n, &out) != 1 || out.size() != 2 || out[0].from != 1 || out[1].from != 0 || out[1].index != 1 || out[1].qty != 1)
+            Fail("holder-only (trusted): the kit must arrive as a holder row");
+        if (coopinv::HandbackMergeHeld(h, n, held, &out) != 1 || out.size() != 2 || out[0].from != 1 || out[1].from != 0 || out[1].index != 1)
+            Fail("holder-only (fresh): the kit must arrive as a holder row");
+        /* nothing local differs: the holder's box as it is (a plain swap delivers the kit) */
+        n = b;
+        if (coopinv::HandbackMergeHeld(h, n, held, &out) != 0 || out.size() != 2 || out[1].from != 0 || out[1].qty != 1)
+            Fail("holder-only (fresh, nothing else local): the holder's rows as they are");
+    }
+    {   /* 5. Holder excess: holder x8, this game x5 - one stack of 8 at this game's cell */
+        h.clear(); b.clear(); n.clear(); held.clear();
+        h.push_back(InvSlot("main", 0, 0, "Dried Meat", 8, 1.0f));
+        b.push_back(InvSlot("main", 0, 0, "Dried Meat", 5, 1.0f));
+        n.push_back(InvSlot("main", 1, 0, "Dried Meat", 5, 1.0f));
+        if (coopinv::HandbackMerge(h, b, n, &out) != 1 || out.size() != 1 || out[0].from != 1 || out[0].qty != 8)
+            Fail("holder excess (trusted): the merged stack must hold 8, in one row");
+        if (coopinv::HandbackMergeHeld(h, n, held, &out) != 1 || out.size() != 1 || out[0].from != 1 || out[0].qty != 8)
+            Fail("holder excess (fresh): the merged stack must hold 8, in one row");
+        /* holder +3 while away, this game took 2 during the wait: 5 + 3 - 2 = 6 */
+        n.clear(); n.push_back(InvSlot("main", 0, 0, "Dried Meat", 3, 1.0f));
+        held.push_back(InvHeld(coopinv::kOpSplit, "main", 0, 0, "Dried Meat", 2, 0));
+        if (coopinv::HandbackMergeHeld(h, n, held, &out) != 1 || out.size() != 1 || out[0].qty != 6)
+            Fail("holder excess with a local take (fresh): the holder's 3 arrive and the 2 taken stay taken");
+    }
+    {   /* 6. Trusted local removal: baseline 5, now 3, holder 5 -> 3 */
+        h.clear(); b.clear(); n.clear(); held.clear();
+        h.push_back(InvSlot("main", 0, 0, "Dried Meat", 5, 1.0f));
+        b = h;
+        n.push_back(InvSlot("main", 0, 0, "Dried Meat", 3, 1.0f));
+        if (coopinv::HandbackMerge(h, b, n, &out) != 1 || out.size() != 1 || out[0].qty != 3)
+            Fail("trusted removal: 2 taken during the wait must stay taken");
+        held.push_back(InvHeld(coopinv::kOpQty, "main", 0, 0, "Dried Meat", 3, 5));
+        if (coopinv::HandbackMergeHeld(h, n, held, &out) != 1 || out.size() != 1 || out[0].qty != 3)
+            Fail("fresh removal: a held count drop 5 -> 3 must stay taken");
+    }
+    {   /* 7. Same record, other cells, same count: one row, never a second copy */
+        h.clear(); b.clear(); n.clear(); held.clear();
+        h.push_back(InvSlot("main", 0, 0, "Dried Meat", 3, 1.0f));
+        h.push_back(InvSlot("main", 1, 0, "Dried Meat", 2, 1.0f));
+        b = h;
+        n.push_back(InvSlot("main", 3, 1, "Dried Meat", 5, 1.0f));
+        if (coopinv::HandbackMerge(h, b, n, &out) != 1 || InvMergeRowsOf(out, h, n, "Dried Meat", &u) != 1 || u != 5 || out[0].from != 1)
+            Fail("same record, other cells (trusted): one row of 5, not this game's row and the holder's");
+        if (coopinv::HandbackMergeHeld(h, n, held, &out) != 1 || InvMergeRowsOf(out, h, n, "Dried Meat", &u) != 1 || u != 5 || out[0].from != 1)
+            Fail("same record, other cells (fresh): one row of 5, not this game's row and the holder's");
+    }
+    {   /* 8. Workbench take / dupe: the kit is in a character's inventory now; the holder's answer still has it */
+        h.clear(); b.clear(); n.clear(); held.clear();
+        h.push_back(InvSlot("main", 0, 0, "Dried Meat", 5, 1.0f));
+        h.push_back(InvSlot("main", 1, 0, "First Aid Kit", 1, 40.0f));
+        n.push_back(InvSlot("main", 0, 0, "Dried Meat", 5, 1.0f));
+        /* fresh: the take was already out of the box when the baseline was read (the baseline lacks the kit too) */
+        b = n;
+        held.push_back(InvHeld(coopinv::kOpRemove, "main", 1, 0, "First Aid Kit", 1, 0));
+        if (coopinv::HandbackMergeHeld(h, n, held, &out) != 1 || InvMergeRowsOf(out, h, n, "First Aid Kit", &u) != 0
+            || InvMergeRowsOf(out, h, n, "Dried Meat", &u) != 1 || u != 5)
+            Fail("workbench take (fresh): the kit taken must not be laid back from the holder's answer (a duplicate)");
+        if (coopinv::HandbackMerge(h, b, n, &out) != 0)
+            Fail("workbench take: counted against the fresh baseline it reads as no difference (why the fresh merge exists)");
+        /* trusted: the baseline the other games have still lists the kit */
+        b = h;
+        if (coopinv::HandbackMerge(h, b, n, &out) != 1 || InvMergeRowsOf(out, h, n, "First Aid Kit", &u) != 0)
+            Fail("workbench take (trusted): the kit taken must not be laid back from the holder's answer (a duplicate)");
+        /* part of a stack taken: 2 of the holder's 5 meat */
+        n.clear(); n.push_back(InvSlot("main", 0, 0, "Dried Meat", 3, 1.0f));
+        held.clear(); held.push_back(InvHeld(coopinv::kOpSplit, "main", 0, 0, "Dried Meat", 2, 0));
+        if (coopinv::HandbackMergeHeld(h, n, held, &out) != 1 || InvMergeRowsOf(out, h, n, "Dried Meat", &u) != 1 || u != 3
+            || InvMergeRowsOf(out, h, n, "First Aid Kit", &u) != 1 || u != 1)
+            Fail("workbench part take (fresh): 3 meat stay, the holder's kit stays");
+        /* a take whose record could not be read: never merged over (the box stands) */
+        held.clear(); held.push_back(InvHeld(coopinv::kOpRemove, "main", 1, 0, "", 1, 0));
+        if (coopinv::HandbackMergeHeld(h, n, held, &out) != -1) Fail("workbench take with no record: the merge must refuse");
+    }
+    {   /* the held moves' units */
+        if (coopinv::HeldUnits(InvHeld(coopinv::kOpAdd, "main", 0, 0, "Pack", 0, 0), &u) != 1 || u != 1) Fail("units: an add of 0 is one");
+        if (coopinv::HeldUnits(InvHeld(coopinv::kOpQty, "main", 0, 0, "Dried Meat", 3, 5), &u) != 1 || u != -2) Fail("units: 5 -> 3 is -2");
+        if (coopinv::HeldUnits(InvHeld(coopinv::kOpQty, "main", 0, 0, "Dried Meat", 8, 5), &u) != 1 || u != 3) Fail("units: 5 -> 8 is +3");
+        if (coopinv::HeldUnits(InvHeld(coopinv::kOpQty, "main", 0, 0, "Dried Meat", 3, 0), &u) != 0) Fail("units: a count change with no count before is not counted");
+        if (coopinv::HeldUnits(InvHeld(coopinv::kOpRemove, "main", 0, 0, "Dried Meat", 0, 0), &u) != 0) Fail("units: a remove of no count is not counted");
+        if (coopinv::HeldUnits(InvHeld(coopinv::kOpCharges, "main", 0, 0, "", 0, 0), &u) != 1 || u != 0) Fail("units: a charges change counts nothing");
+    }
+    {   /* the merged layout: this game's rows fixed at their cells, the holder's kit moved off a cell this game's Arrange took */
+        std::vector<coopinv::LaySec> secs(1);
+        secs[0].name = "main"; secs[0].w = 4; secs[0].h = 1;
+        std::vector<coopinv::LayItem> ours(1), theirs(1);
+        ours[0].section = "main"; ours[0].x = 1; ours[0].y = 0; ours[0].w = 1; ours[0].h = 1;
+        theirs[0] = ours[0];
+        if (coopinv::HandbackLayout(secs, ours, &theirs) != 1 || ours[0].x != 1 || theirs[0].x != 0)
+            Fail("layout: this game's row keeps its cell and the holder's row goes to the first free cell");
+    }
+}
 void t_inv2a_net_diff()
 {
     std::vector<coopinv::Slot> base, cur;
@@ -2180,28 +2344,28 @@ void t_inv2a_net_diff()
         n = b;
         if (coopinv::HandbackMerge(h, b, n, &out) != 0 || out.size() != 2 || out[0].from != 0 || out[0].qty != 5 || out[1].qty != 1)
             Fail("merge: no local difference must lay the holder's rows unchanged");
-        /* add: the holder's rows are laid first, then a pack put in during the wait */
+        /* add: this game's rows go first at their own cells (a pack put in during the wait among them), then the holder's kit */
         n = b; n.push_back(InvSlot("main", 2, 0, "Pack", 1, 1.0f));
-        if (coopinv::HandbackMerge(h, b, n, &out) != 1 || out.size() != 3 || out[0].from != 0 || out[0].qty != 5 || out[1].from != 0
-            || out[1].qty != 1 || out[2].from != 1 || n[out[2].index].sid != "Pack" || out[2].qty != 1)
-            Fail("merge: the holder's rows are laid first and an item added during the wait after them");
-        /* add to a stack: the holder's stack of the record grows */
+        if (coopinv::HandbackMerge(h, b, n, &out) != 1 || out.size() != 3 || out[0].from != 1 || out[0].qty != 5 || out[1].from != 1
+            || n[out[1].index].sid != "Pack" || out[1].qty != 1 || out[2].from != 0 || out[2].index != 1 || out[2].qty != 1)
+            Fail("merge: this game's rows are laid first and the holder's kit after them");
+        /* add to a stack: this game's stack of the record stands as it is */
         n.clear(); n.push_back(InvSlot("main", 0, 0, "Dried Meat", 8, 1.0f));
-        if (coopinv::HandbackMerge(h, b, n, &out) != 1 || out.size() != 2 || out[0].from != 0 || out[0].qty != 8)
-            Fail("merge: a stack grown during the wait must grow the holder's stack");
+        if (coopinv::HandbackMerge(h, b, n, &out) != 1 || out.size() != 2 || out[0].from != 1 || out[0].qty != 8)
+            Fail("merge: a stack grown during the wait must stand");
         /* remove: meat taken out during the wait leaves the holder's meat */
         n.clear();
         if (coopinv::HandbackMerge(h, b, n, &out) != 1 || out.size() != 1 || out[0].from != 0 || out[0].index != 1 || out[0].qty != 1)
             Fail("merge: an item taken during the wait must be taken from the holder's rows");
-        /* remove, not present: the holder has no meat - nothing goes below zero, the rest stands */
+        /* remove, not present: the holder has no meat - nothing goes below zero, the rest stands (the holder's box as it is) */
         std::vector<coopinv::Slot> h2(1, InvSlot("main", 1, 0, "First Aid Kit", 1, 40.0f));
-        if (coopinv::HandbackMerge(h2, b, n, &out) != 1 || out.size() != 1 || out[0].from != 0 || out[0].qty != 1)
+        if (coopinv::HandbackMerge(h2, b, n, &out) != 0 || out.size() != 1 || out[0].from != 0 || out[0].qty != 1)
             Fail("merge: taking a record the holder has not must take nothing");
         /* partial remove: 2 of 5 taken during the wait */
         n.clear(); n.push_back(InvSlot("main", 0, 0, "Dried Meat", 3, 1.0f));
         if (coopinv::HandbackMerge(h, b, n, &out) != 1 || out.size() != 2 || out[0].qty != 3 || out[1].qty != 1)
             Fail("merge: a part taken during the wait must lower the holder's stack");
-        /* the merged set laid out before anything is removed: the holder's rows at their cells, then this game's at their own
+        /* the merged set laid out before anything is removed: the fixed rows at their cells, then the others at their own
            cell or the first free one (y outer, x inner) */
         {
             std::vector<coopinv::LaySec> secs(1);

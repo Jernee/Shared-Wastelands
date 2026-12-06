@@ -292,67 +292,150 @@ inline int ConsumePartial(const int* qty, int n, int need, int* after)
     return -1;
 }
 
-/* A hand-back answered with contents: the holder's rows go in and the moves this game made on the box while the hand-back
-   waited are laid on top, never erased. Per item record (sid) the local difference is its count now less its count in the
-   baseline saved when the hand-back asked.
-   - more now: this game's rows of the record that the baseline has not at that cell go in first (each at its own cell, up to the
-     difference); what is left grows a holder row of the record; with none, this game's other rows of the record are used.
-   - fewer now: taken from the holder's rows of the record, last rows first, never below zero (a record the holder has not is
-     simply not there to take).
-   out, in laying order: the holder's rows (from 0, index into holder) with their counts first - one layout, so they fit together;
-   a holder row taken to zero is left out - then this game's rows (from 1, index into now), each laid at its own cell or, when that
-   is taken, a free one (HandbackLayout). 1 = there was a local difference, 0 = none (out is the holder's rows as they are). */
+/* A hand-back answered with contents: the holder's rows fill in around this game's box, never over it.
+   0.4.6 fix (base storage desync): the merge used to count only per record (sid) and lay the holder's rows at the holder's cells
+   first, with nothing of this game's laid unless a record's count had changed. An Arrange moves cells and no count, so the holder's
+   rows went in as they were and the old layout came back; an item put in before the baseline was read had no count change either and
+   was swapped out (the item vanished). Now each record's COUNT is decided first (HandbackMerge: the safety net's baseline;
+   HandbackMergeHeld: the moves held during the wait), and the rows are built by HandbackRows:
+   - this game's rows go in first, each at its own cell, up to the record's count (a lower count trims this game's last rows);
+   - a record's count above what this game has grows this game's first row of it (no second row of the same record because only its
+     cells differ), never by more than the holder has of it;
+   - a record this game has no row of comes from the holder's rows, first rows first, up to the count - laid at the holder's cell
+     when it is free, else at a free one (HandbackLayout, with this game's rows as the fixed set).
+   out, in laying order: this game's rows (from 1, index into now), then the holder's (from 0, index into holder), each with its count.
+   1 = the merged box differs from the holder's rows; 0 = it is the holder's rows as they are (out is those rows, from 0). */
 struct MergeRow { int from; size_t index; int qty; };
+/* one row as the merged box would hold it: (section, x, y, record, count), for the "is it the holder's box" compare */
+struct MergeKey { std::string section; int x, y; std::string sid; int qty; };
+inline bool MergeKeyLess(const MergeKey& a, const MergeKey& b)
+{
+    const int c = SlotCmp(a.section, a.x, a.y, b.section, b.x, b.y);
+    if (c != 0) return c < 0;
+    if (a.sid != b.sid) return a.sid < b.sid;
+    return a.qty < b.qty;
+}
+inline MergeKey MergeKeyOf(const Slot& s, int qty)
+{
+    MergeKey k; k.section = s.section; k.x = s.x; k.y = s.y; k.sid = s.sid; k.qty = qty;
+    return k;
+}
+inline int HandbackRows(const std::vector<Slot>& holder, const std::vector<Slot>& now, const std::map<std::string, long long>& target,
+                        std::vector<MergeRow>* out)
+{
+    out->clear();
+    std::map<std::string, long long> left(target), hsum;
+    for (size_t i = 0; i < holder.size(); ++i) hsum[holder[i].sid] += holder[i].qty;
+    std::map<std::string, size_t> firstOurs;   /* record -> its first row in out */
+    for (size_t j = 0; j < now.size(); ++j)
+    {
+        if (now[j].qty <= 0) continue;
+        long long& l = left[now[j].sid];
+        if (l <= 0) continue;
+        const int g = (l < (long long)now[j].qty) ? (int)l : now[j].qty;
+        MergeRow r; r.from = 1; r.index = j; r.qty = g;
+        if (firstOurs.find(now[j].sid) == firstOurs.end()) firstOurs[now[j].sid] = out->size();
+        out->push_back(r); l -= g;
+    }
+    for (std::map<std::string, size_t>::const_iterator f = firstOurs.begin(); f != firstOurs.end(); ++f)
+    {   /* the holder has more of a record this game has: this game's first row of it grows, by no more than the holder has */
+        long long& l = left[f->first];
+        if (l <= 0) continue;
+        const long long cap = hsum[f->first];
+        const long long g = (l < cap) ? l : cap;
+        if (g > 0) (*out)[f->second].qty += (int)g;
+        l = 0;
+    }
+    for (size_t i = 0; i < holder.size(); ++i)
+    {
+        if (holder[i].qty <= 0 || firstOurs.find(holder[i].sid) != firstOurs.end()) continue;
+        long long& l = left[holder[i].sid];
+        if (l <= 0) continue;
+        const int g = (l < (long long)holder[i].qty) ? (int)l : holder[i].qty;
+        MergeRow r; r.from = 0; r.index = i; r.qty = g;
+        out->push_back(r); l -= g;
+    }
+    std::vector<MergeKey> mk, hk;
+    for (size_t r = 0; r < out->size(); ++r)
+    {
+        const MergeRow& m = (*out)[r];
+        mk.push_back(MergeKeyOf((m.from == 1) ? now[m.index] : holder[m.index], m.qty));
+    }
+    for (size_t i = 0; i < holder.size(); ++i)
+        if (holder[i].qty > 0) hk.push_back(MergeKeyOf(holder[i], holder[i].qty));
+    std::sort(mk.begin(), mk.end(), MergeKeyLess);
+    std::sort(hk.begin(), hk.end(), MergeKeyLess);
+    int same = (mk.size() == hk.size()) ? 1 : 0;
+    for (size_t r = 0; same != 0 && r < mk.size(); ++r)
+        if (SlotCmp(mk[r].section, mk[r].x, mk[r].y, hk[r].section, hk[r].x, hk[r].y) != 0 || mk[r].sid != hk[r].sid || mk[r].qty != hk[r].qty)
+            same = 0;
+    if (same == 0) return 1;
+    out->clear();
+    for (size_t i = 0; i < holder.size(); ++i)
+        if (holder[i].qty > 0) { MergeRow r; r.from = 0; r.index = i; r.qty = holder[i].qty; out->push_back(r); }
+    return 0;
+}
+/* A TRUSTED baseline - the safety net's last-announced contents, which the other games have too (a baseline that was already there
+   when the hand-back asked; InvNetHoldBase keeps it). Per record, the holder's count plus this game's change since it (now less base),
+   never below zero; the rows by HandbackRows. */
 inline int HandbackMerge(const std::vector<Slot>& holder, const std::vector<Slot>& base, const std::vector<Slot>& now,
                          std::vector<MergeRow>* out)
 {
+    std::map<std::string, long long> target;
+    for (size_t i = 0; i < holder.size(); ++i) target[holder[i].sid] += holder[i].qty;
+    for (size_t j = 0; j < now.size(); ++j) target[now[j].sid] += now[j].qty;
+    for (size_t i = 0; i < base.size(); ++i) target[base[i].sid] -= base[i].qty;
+    for (std::map<std::string, long long>::iterator t = target.begin(); t != target.end(); ++t)
+        if (t->second < 0) t->second = 0;
+    return HandbackRows(holder, now, target, out);
+}
+/* A move this game made on a box while its hand-back waited (the drain's held arm, InvNetHoldMove), as the ring held it, with the
+   item's record read where the move itself carried none (a remove or a count change reads no fields). */
+struct HeldMove
+{
+    int op;
+    std::string section; int x, y;
+    std::string sid;
+    int qty, qtyBefore;    /* the message's quantity; op 2: the stack's count before it (0 = not read) */
+    HeldMove() : op(0), x(0), y(0), qty(0), qtyBefore(0) {}
+};
+/* the units of one held move, signed (put in > 0, taken out < 0). 1 = known; 0 = not (no record, no count, op 2 with no count
+   before) - the caller does not merge over a box it cannot count. */
+inline int HeldUnits(const HeldMove& m, long long* units)
+{
+    *units = 0;
+    if (m.op == kOpCharges) return 1;
+    if (m.sid.empty()) return 0;
+    if (m.op == kOpAdd) { *units = (m.qty > 0) ? m.qty : 1; return 1; }
+    if (m.op == kOpRemove || m.op == kOpSplit) { if (m.qty <= 0) return 0; *units = -(long long)m.qty; return 1; }
+    if (m.op == kOpQty) { if (m.qtyBefore <= 0 || m.qty < 0) return 0; *units = (long long)m.qty - m.qtyBefore; return 1; }
+    return 0;
+}
+/* A FRESH baseline - read from the live box when the hand-back began (InvNetHoldBase), so it may already hold a move of this game's
+   or already lack one (the move's ring ticket says nothing reliable about which). It is not used for counting: per record, the
+   holder's count plus the units of every move this game held during the wait, never below zero; the rows by HandbackRows.
+   - an item put in (held op 0) stays, whether or not the baseline read it;
+   - an item taken out (a workbench take: held op 1 / 3, or op 2 down) is taken from the holder's count, so the holder's row of it
+     is not laid back as a second copy beside the one the taker now carries;
+   - an Arrange (no count change) keeps this game's cells;
+   - a row this game's copy has and the holder's has not, with no move of this game's behind it, is the holder's removal while this
+     game was away (a stale copy): it goes, as it did before this fix.
+   -1 = a held move could not be counted (nothing is merged; the caller keeps this game's box). */
+inline int HandbackMergeHeld(const std::vector<Slot>& holder, const std::vector<Slot>& now, const std::vector<HeldMove>& held,
+                             std::vector<MergeRow>* out)
+{
     out->clear();
-    std::map<std::string, long long> delta;
-    for (size_t j = 0; j < now.size(); ++j) delta[now[j].sid] += now[j].qty;
-    for (size_t i = 0; i < base.size(); ++i) delta[base[i].sid] -= base[i].qty;
-    std::vector<int> hq(holder.size());
-    for (size_t i = 0; i < holder.size(); ++i) hq[i] = holder[i].qty;
-    std::vector<MergeRow> adds;
-    int changed = 0;
-    for (std::map<std::string, long long>::const_iterator d = delta.begin(); d != delta.end(); ++d)
+    std::map<std::string, long long> target;
+    for (size_t i = 0; i < holder.size(); ++i) target[holder[i].sid] += holder[i].qty;
+    for (size_t k = 0; k < held.size(); ++k)
     {
-        if (d->second == 0) continue;
-        changed = 1;
-        if (d->second < 0)
-        {
-            long long take = -d->second;
-            for (size_t k = holder.size(); k > 0 && take > 0; --k)
-            {
-                const size_t i = k - 1;
-                if (holder[i].sid != d->first || hq[i] <= 0) continue;
-                const int t = (take < (long long)hq[i]) ? (int)take : hq[i];
-                hq[i] -= t; take -= t;
-            }
-            continue;
-        }
-        long long give = d->second;
-        for (int pass = 0; pass < 2 && give > 0; ++pass)
-        {
-            for (size_t j = 0; j < now.size() && give > 0; ++j)
-            {
-                if (now[j].sid != d->first || now[j].qty <= 0) continue;
-                int inBase = 0;
-                for (size_t i = 0; i < base.size(); ++i)
-                    if (base[i].sid == now[j].sid && base[i].section == now[j].section && base[i].x == now[j].x && base[i].y == now[j].y) { inBase = 1; break; }
-                if ((pass == 0) != (inBase == 0)) continue;   /* the first pass takes rows new since the ask, the second the others */
-                const int g = (give < (long long)now[j].qty) ? (int)give : now[j].qty;
-                MergeRow r; r.from = 1; r.index = j; r.qty = g;
-                adds.push_back(r); give -= g;
-            }
-            if (pass == 0)
-                for (size_t i = 0; i < holder.size() && give > 0; ++i)
-                    if (holder[i].sid == d->first && hq[i] > 0) { hq[i] += (int)give; give = 0; }
-        }
+        long long u = 0;
+        if (HeldUnits(held[k], &u) == 0) return -1;
+        if (u != 0) target[held[k].sid] += u;
     }
-    for (size_t i = 0; i < holder.size(); ++i)
-        if (hq[i] > 0) { MergeRow r; r.from = 0; r.index = i; r.qty = hq[i]; out->push_back(r); }
-    out->insert(out->end(), adds.begin(), adds.end());
-    return changed;
+    for (std::map<std::string, long long>::iterator t = target.begin(); t != target.end(); ++t)
+        if (t->second < 0) t->second = 0;
+    return HandbackRows(holder, now, target, out);
 }
 
 /* A move this game made on a box before it saved the box's baseline for a hand-back is already in that baseline; it is taken back

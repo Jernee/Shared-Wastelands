@@ -185,7 +185,7 @@ void InvNetNoteHook(unsigned int uid, const char* boxKey, int op);
 void InvNetForget(unsigned int uid, const std::string& boxKey);
 void InvNetHoldBase(void* b, const std::string& boxKey);
 void InvNetHoldEnd(const std::string& boxKey);
-int InvNetHoldMove(const std::string& key, long seq, const ItemMoveMsg& m, int qtyBefore);
+int InvNetHoldMove(const std::string& key, long seq, const ItemMoveMsg& m, int qtyBefore, const std::string& sidHint);
 std::string InvNetHoldSay(int hm);
 void InvNetHoldFollow(const ItemMoveMsg& m, int ok);
 /* 1 = the box's stored record is not decided yet at this load, so its moves wait (defined beside the box records below) */
@@ -31551,7 +31551,15 @@ void ItemsTickDrain()
                 if (ItHandbackWaiting(std::string(cur.boxKey)) != 0 || BoxApplyHolds(cur.boxKey) != 0)
                 {   /* the move stands in the box; InvNetHoldMove squares it with the baseline saved for the wait (a hand-back's, or the
                        stored box record's apply at this load) */
-                    const int hm = InvNetHoldMove(std::string(cur.boxKey), (long)cur.seq, m, cur.qtyBefore);
+                    /* 0.4.6 fix: a remove or a count drop reads no fields - its record is named from this drain's ADD of the same
+                       object (a take onto a character, an Arrange's re-add), as P110 names a take; pointer compares only */
+                    std::string heldSid = (cur.fields != 0) ? std::string(cur.baseSid, strnlen(cur.baseSid, kSidCap)) : std::string();
+                    for (int a = 0; heldSid.empty() && cur.item != 0 && a < n; ++a)
+                    {
+                        const ItEntry& ae = g_ring[idx[a]];
+                        if (a != k && ae.op == 0 && ae.item == cur.item && ae.fields != 0) heldSid.assign(ae.baseSid, strnlen(ae.baseSid, kSidCap));
+                    }
+                    const int hm = InvNetHoldMove(std::string(cur.boxKey), (long)cur.seq, m, cur.qtyBefore, heldSid);
                     if (ItBoxSayForKey(cur.boxKey) != 0)
                         DebugLog("[ITEMS] box move held '" + std::string(cur.boxKey) + "' op=" + N((long long)m.op) + ": this game's"
                                  " hand-back of the box, or the apply of its stored record at this load, waits; the move stays in the box - "
@@ -44826,6 +44834,7 @@ int InvNetRead(::Inventory* inv, std::vector<coopinv::Slot>* out);
 int InvNetBaseOf(const std::string& boxKey, std::vector<coopinv::Slot>* out);
 void InvNetBaseSet(const std::string& boxKey, const std::vector<coopinv::Slot>& base);
 int InvNetHoldUnsure(const std::string& boxKey);
+int InvNetHoldFresh(const std::string& boxKey, std::vector<coopinv::HeldMove>* held);
 long long g_handbackMergeLines = 0, g_handbackMergeLost = 0, g_handbackProbes = 0;
 /* MAIN THREAD: each item's footprint in the box (Item +0x130 / +0x134), in InvNetRead's own order (sections in map order, then each
    section's rows). 1 read, 0 not. */
@@ -44899,16 +44908,19 @@ int ItHandbackDimsOf(const cooppar::ParityItem& p, int* w, int* h)
     *w = iw; *h = ih;
     return 1;
 }
-/* MAIN THREAD: a hand-back answered with contents, with the baseline saved when it asked: the answer's rows with this game's moves
-   since the ask laid on top (coopinv::HandbackMerge), laid out BEFORE anything is removed (coopinv::HandbackLayout: the holder's
-   rows at their cells first, then this game's at their own cell or a free one). This game's rows are matched to its live items by
-   their place in the box (the same walk, row for row), not by record and cell.
-   1 = *merged is the box to swap in (holder rows first), *holder the answer's rows as the safety net reads rows, *holderAt each
-       merged row's holder row (-1 = one of this game's);
-   0 = no local difference, or no baseline and no move held - the answer goes in as it is;
+/* MAIN THREAD: a hand-back answered with contents, with the baseline saved when it asked: this game's box with the answer filling in
+   around it - each record's count from the safety net's baseline when that was already there (coopinv::HandbackMerge), else from
+   the moves held during the wait (coopinv::HandbackMergeHeld: a baseline read off the live box at the ask may already hold, or
+   already lack, a move of this game's) - laid out BEFORE anything is removed (coopinv::HandbackLayout: this game's rows at their own
+   cells first, so an Arrange stands, then the holder's at their own cell or a free one). This game's rows are matched to its live
+   items by their place in the box (the same walk, row for row), not by record and cell.
+   1 = *merged is the box to swap in (this game's rows first), *holder the answer's rows as the safety net reads rows, *holderAt
+       each merged row's holder row (-1 = one of this game's);
+   0 = the merged box is the answer as it is, or no baseline and no move held - the answer goes in as it is;
   -1 = this game's items could not be matched row for row - the answer waits (asked again);
   -2 = this game's box stands (ItHandbackKeepOwn, *why says why): the merged set does not fit, a footprint or a section could not
-       be read, this game's box could not be read, or a move made before the wait could not be taken out of the saved baseline. */
+       be read, this game's box could not be read, a move made before the wait could not be taken out of the saved baseline, or (a
+       fresh baseline) a held move could not be counted. */
 int ItHandbackMergeBuild(const cooppar::ParityBox& a, ::Inventory* inv, cooppar::ParityBox* merged,
                          std::vector<coopinv::Slot>* holder, std::vector<int>* holderAt, std::string* why)
 {
@@ -44930,7 +44942,11 @@ int ItHandbackMergeBuild(const cooppar::ParityBox& a, ::Inventory* inv, cooppar:
         s.sid = a.items[i].baseSid; s.qty = a.items[i].quantity; s.charges = a.items[i].charges;
     }
     std::vector<coopinv::MergeRow> rows;
-    if (coopinv::HandbackMerge(*holder, base, now, &rows) == 0) return 0;
+    std::vector<coopinv::HeldMove> held;
+    const int fresh = InvNetHoldFresh(a.key, &held);   /* 0.4.6 fix: a baseline read off the live box at the ask is not counted against */
+    const int mr = (fresh != 0) ? coopinv::HandbackMergeHeld(*holder, now, held, &rows) : coopinv::HandbackMerge(*holder, base, now, &rows);
+    if (mr < 0) { *why = "a move held during the wait could not be counted (no record or no count before it)"; return -2; }
+    if (mr == 0) return 0;
     std::vector<cooppar::ParityItem> live;
     std::vector<int> dw, dh;
     int same = (ItParityContents(inv, &live) != 0 && ItHandbackDims(inv, &dw, &dh) != 0 && live.size() == now.size()
@@ -44948,7 +44964,7 @@ int ItHandbackMergeBuild(const cooppar::ParityBox& a, ::Inventory* inv, cooppar:
         return -1;
     }
     std::vector<coopinv::LaySec> secs;
-    std::vector<coopinv::LayItem> hl, ol;
+    std::vector<coopinv::LayItem> hl, ol;   /* ol: this game's rows, fixed at their own cells; hl: the holder's, at their cell or a free one */
     for (size_t r = 0; r < rows.size(); ++r)
     {
         const coopinv::MergeRow& m = rows[r];
@@ -44979,45 +44995,47 @@ int ItHandbackMergeBuild(const cooppar::ParityBox& a, ::Inventory* inv, cooppar:
             secs.push_back(s);
         }
     }
-    const std::vector<coopinv::LayItem> olAsked(ol);
-    if (coopinv::HandbackLayout(secs, hl, &ol) == 0)
+    const std::vector<coopinv::LayItem> hlAsked(hl);
+    if (coopinv::HandbackLayout(secs, ol, &hl) == 0)
     {
-        *why = "the holder's " + N((long long)hl.size()) + " row(s) and this game's " + N((long long)ol.size())
-             + " row(s) since the ask do not fit in the box together";
+        *why = "this game's " + N((long long)ol.size()) + " row(s) and the holder's " + N((long long)hl.size())
+             + " row(s) do not fit in the box together";
         return -2;
     }
     *merged = a;
     merged->items.clear();
     holderAt->clear();
-    size_t oi = 0;
+    size_t hi = 0;
     long long moved = 0;
     for (size_t r = 0; r < rows.size(); ++r)
     {
         const coopinv::MergeRow& m = rows[r];
         if (m.from == 0)
         {
-            cooppar::ParityItem p = a.items[m.index]; p.quantity = m.qty;
+            cooppar::ParityItem p = a.items[m.index]; p.quantity = m.qty; p.x = hl[hi].x; p.y = hl[hi].y;
+            if (hl[hi].x != hlAsked[hi].x || hl[hi].y != hlAsked[hi].y) ++moved;
+            ++hi;
             merged->items.push_back(p); holderAt->push_back((int)m.index);
             continue;
         }
-        cooppar::ParityItem p = live[m.index]; p.quantity = m.qty; p.x = ol[oi].x; p.y = ol[oi].y;
-        if (ol[oi].x != olAsked[oi].x || ol[oi].y != olAsked[oi].y) ++moved;
-        ++oi;
+        cooppar::ParityItem p = live[m.index]; p.quantity = m.qty;   /* this game's row at its own cell (the layout's fixed set) */
         merged->items.push_back(p); holderAt->push_back(-1);
     }
     merged->digest = cooppar::ParityDigestOf(merged->items);
     if (g_handbackMergeLines < 40)
     {
         ++g_handbackMergeLines;
-        DebugLog("[BOXOWN] handback merge key=" + a.key + " - the holder's " + N((long long)hl.size()) + " row(s) are laid first, then"
-                 " this game's " + N((long long)ol.size()) + " row(s) since the ask (" + N(moved) + " at a free cell, their own being"
-                 " taken); the whole set fits, " + N((long long)merged->items.size()) + " row(s) in all");
+        DebugLog("[BOXOWN] handback merge key=" + a.key + " - this game's " + N((long long)ol.size()) + " row(s) stand at their own"
+                 " cells, the holder's " + N((long long)hl.size()) + " row(s) fill in (" + N(moved) + " at a free cell, their own being taken);"
+                 " counted by " + std::string((fresh != 0) ? "the moves held during the wait" : "the safety net's baseline") + "; the whole set"
+                 " fits, " + N((long long)merged->items.size()) + " row(s) in all");
     }
     return 1;
 }
 /* MAIN THREAD, after a merged swap: the safety net's baseline becomes what the other games have of the box - the holder's rows as
-   answered - so its next visit sends exactly the moves laid on top (this game's rows as adds, the holder's stacks it changed as
-   counts, the ones it took as removes). Built from what the swap laid (placed, per merged row), not from a read of the box. A
+   answered - so its next visit sends exactly what this game's box differs by (this game's rows as adds, the holder's stacks it changed
+   as counts, the ones it took as removes, a row at another cell - an Arrange, a holder row moved off a cell this game's row holds -
+   as a remove and an add). Built from what the swap laid (placed, per merged row), not from a read of the box. A
    holder row the box refused is left out of it, so nothing is sent about that item: this game's copy is without it and the other
    games keep it in theirs. */
 void ItHandbackMergeDone(const std::string& key, const std::vector<coopinv::Slot>& holder, const std::vector<int>& holderAt,
@@ -49317,6 +49335,12 @@ void InvNetForget(unsigned int uid, const std::string& boxKey)
    before it is already in that baseline - and the boxes whose baseline a held move could not be squared with (InvNetHoldMove) */
 std::map<std::string, LONG> g_invNetHoldSeq;
 std::set<std::string> g_invNetHoldUnsure;
+/* 0.4.6 fix: the boxes whose baseline InvNetHoldBase read off the live box at the ask (FRESH: it may already hold, or already lack, a
+   move of this game's), and per box every move held during its wait, its record read (coopinv::HandbackMergeHeld counts by these) */
+std::set<std::string> g_invNetHoldFresh;
+std::map<std::string, std::vector<coopinv::HeldMove> > g_invNetHoldMoves;
+const size_t kInvNetHoldMovesCap = 1024;   /* per box; past it the box is marked unsure (its answer is not merged) */
+long long g_invNetHoldUncounted = 0;
 long long g_invNetHoldLaidBack = 0, g_invNetHoldFollowed = 0, g_invNetHoldKept = 0, g_invNetHoldKeptWaiting = 0;
 void InvNetClearAll()
 {
@@ -49325,6 +49349,7 @@ void InvNetClearAll()
     g_invNetChars.clear(); g_invNetBoxes.clear();
     g_invNetCharIdx = 0; g_invNetBoxIdx = 0; g_invNetBoxListEver = 0;
     g_invNetHoldSeq.clear(); g_invNetHoldUnsure.clear();
+    g_invNetHoldFresh.clear(); g_invNetHoldMoves.clear();
     g_handbackNetOwed.clear();
 }
 /* is `item` a watched loot2c book (not yet settled)? pointer compares only */
@@ -49578,6 +49603,7 @@ void InvNetHoldBase(void* b, const std::string& boxKey)
     {   /* with the ring's next ticket: a move rung before it is in this baseline (InvNetHoldMove takes it back out) */
         g_invNetBase[k] = cur;
         g_invNetHoldSeq[boxKey] = ::InterlockedCompareExchange(&g_ticket, 0, 0);
+        g_invNetHoldFresh.insert(boxKey);   /* not the other games' contents: the merge counts by the held moves instead */
     }
 }
 /* MAIN THREAD: the safety net's baseline for a box - 1 and *out filled when there is one */
@@ -49598,20 +49624,32 @@ void InvNetHoldEnd(const std::string& boxKey)
 {
     g_invNetHoldSeq.erase(boxKey);
     g_invNetHoldUnsure.erase(boxKey);
+    g_invNetHoldFresh.erase(boxKey);
+    g_invNetHoldMoves.erase(boxKey);
+}
+/* MAIN THREAD: 1 = the box's baseline was read off the live box when its hand-back asked (*held: the moves held since); 0 = it is the
+   safety net's own, already there (trusted: the other games have it too) */
+int InvNetHoldFresh(const std::string& boxKey, std::vector<coopinv::HeldMove>* held)
+{
+    held->clear();
+    if (g_invNetHoldFresh.count(boxKey) == 0) return 0;
+    std::map<std::string, std::vector<coopinv::HeldMove> >::const_iterator hm = g_invNetHoldMoves.find(boxKey);
+    if (hm != g_invNetHoldMoves.end()) *held = hm->second;
+    return 1;
 }
 /* MAIN THREAD: 1 = a move held on the box could not be squared with its saved baseline - the hand-back answer is not merged */
 int InvNetHoldUnsure(const std::string& boxKey)
 {
     return (g_invNetHoldUnsure.count(boxKey) != 0) ? 1 : 0;
 }
-const int kHoldAfter = 0, kHoldLaidBack = 1, kHoldSavedNow = 2, kHoldUnsure = 3, kHoldNoBase = 4, kHoldInPack = 5;
+const int kHoldAfter = 0, kHoldLaidBack = 1, kHoldSavedNow = 2, kHoldUnsure = 3, kHoldNoBase = 4, kHoldInPack = 5, kHoldUncounted = 6;
 /* MAIN THREAD, the drain: a move on a box refused because this game's hand-back of it waits (kBoxNoAnswer). The move stands in the
    box. Rung after the baseline was saved: the merge or the safety net's next visit carries it (kHoldAfter). Rung before it
    (coopown::HandbackMoveBeforeHold) - or with no baseline yet, which is saved now - it is already in the baseline, so it is taken
    back out of it (coopinv::UnapplyOp: kHoldLaidBack / kHoldSavedNow). One that cannot be taken out, or a box whose baseline cannot
    be read, marks the box: its answer is not merged and this game's box stands (kHoldUnsure / kHoldNoBase). A move inside a pack
    is not in the baseline's rows and marks the box too (kHoldInPack). */
-int InvNetHoldMove(const std::string& key, long seq, const ItemMoveMsg& m, int qtyBefore)
+int InvNetHoldMove(const std::string& key, long seq, const ItemMoveMsg& m, int qtyBefore, const std::string& sidHint)
 {
     if (m.bagPath.has != 0)
     {   /* the baseline lists the box's own rows, not a pack's contents: the box is marked, so the answer is not merged over it */
@@ -49620,7 +49658,8 @@ int InvNetHoldMove(const std::string& key, long seq, const ItemMoveMsg& m, int q
         return kHoldInPack;
     }
     const std::string k = InvNetKey(0, key);
-    int saved = 0;
+    int saved = 0, uncounted = 0;
+    std::string sid = m.baseSid;   /* the move's record, read below where the move carries none (a fresh baseline) */
     if (g_invNetBase.find(k) == g_invNetBase.end())
     {
         void* b = ItBoxResolve(key.c_str());
@@ -49628,15 +49667,51 @@ int InvNetHoldMove(const std::string& key, long seq, const ItemMoveMsg& m, int q
         if (g_invNetBase.find(k) == g_invNetBase.end()) { g_invNetHoldUnsure.insert(key); ++g_invNetHoldKept; return kHoldNoBase; }
         saved = 1;
     }
+    if (g_invNetHoldFresh.count(key) != 0)
+    {   /* 0.4.6 fix: every held move is kept, whatever its ticket - with a fresh baseline the merge counts by these, not by the baseline.
+           A remove or a count change carries no record: it is read from the drain's hint (the take's own ADD), else the stack still at
+           the cell (a split, a count change), else the baseline's row at the cell. One that cannot be counted marks the box. */
+        coopinv::HeldMove hm;
+        hm.op = m.op; hm.section = m.section; hm.x = m.x; hm.y = m.y; hm.qty = m.quantity; hm.qtyBefore = qtyBefore;
+        hm.sid = !sid.empty() ? sid : sidHint;
+        if (hm.sid.empty() && (m.op == coopinv::kOpQty || m.op == coopinv::kOpSplit))
+        {
+            void* b = ItBoxResolve(key.c_str());
+            ::Inventory* inv = (b != 0) ? ItBoxInventory(b) : 0;
+            std::vector<coopinv::Slot> live;
+            if (inv != 0 && InvNetRead(inv, &live) == 1)
+            {
+                const int at = coopinv::FindSlot(live, m.section, m.x, m.y);
+                if (at >= 0) hm.sid = live[(size_t)at].sid;
+            }
+        }
+        if (hm.sid.empty() && m.op != coopinv::kOpCharges)
+        {
+            const std::vector<coopinv::Slot>& bl = g_invNetBase[k];
+            const int at = coopinv::FindSlot(bl, m.section, m.x, m.y);
+            if (at >= 0) hm.sid = bl[(size_t)at].sid;
+        }
+        sid = hm.sid;
+        std::vector<coopinv::HeldMove>& list = g_invNetHoldMoves[key];
+        long long u = 0;
+        if (coopinv::HeldUnits(hm, &u) == 0 || list.size() >= kInvNetHoldMovesCap)
+        {   /* the baseline is still squared below, for the safety net's sends after the box stands */
+            g_invNetHoldUnsure.insert(key);
+            ++g_invNetHoldKept; ++g_invNetHoldUncounted;
+            uncounted = 1;
+        }
+        else list.push_back(hm);
+    }
     std::map<std::string, LONG>::const_iterator hs = g_invNetHoldSeq.find(key);
-    if (hs == g_invNetHoldSeq.end() || coopown::HandbackMoveBeforeHold(seq, (long)hs->second) == 0) return kHoldAfter;
-    if (coopinv::UnapplyOp(&g_invNetBase[k], m.op, m.section, m.x, m.y, m.baseSid, m.quantity, qtyBefore) == 0)
+    if (hs == g_invNetHoldSeq.end() || coopown::HandbackMoveBeforeHold(seq, (long)hs->second) == 0) return (uncounted != 0) ? kHoldUncounted : kHoldAfter;
+    if (coopinv::UnapplyOp(&g_invNetBase[k], m.op, m.section, m.x, m.y, sid, m.quantity, qtyBefore) == 0)
     {
         g_invNetHoldUnsure.insert(key);
         ++g_invNetHoldKept;
         return kHoldUnsure;
     }
     ++g_invNetHoldLaidBack;
+    if (uncounted != 0) return kHoldUncounted;
     return (saved != 0) ? kHoldSavedNow : kHoldLaidBack;
 }
 /* the drain's "box move held" line: what happens to the move */
@@ -49654,6 +49729,9 @@ std::string InvNetHoldSay(int hm)
     if (hm == kHoldNoBase)
         return "no baseline could be read for the box, so the holder's answer is not swapped in: this game's box stands and this"
                " move is not sent to the other games";
+    if (hm == kHoldUncounted)
+        return "its item or its count could not be read, so it cannot be counted against the holder's answer (0.4.6 fix: a fresh baseline"
+               " is counted by the held moves), and the holder's answer is not swapped in: this game's box stands with the move in it";
     if (hm == kHoldInPack)
         return "it is inside a pack, which the baseline saved for the wait does not list, so the holder's answer is not swapped in:"
                " this game's box stands with the move in it, and the move itself is not sent to the other games";
@@ -49685,7 +49763,8 @@ void InvNetClearAllButWaiting()
 {
     std::map<std::string, std::vector<coopinv::Slot> > keep;
     std::map<std::string, LONG> keepSeq;
-    std::set<std::string> keepUnsure;
+    std::set<std::string> keepUnsure, keepFresh;
+    std::map<std::string, std::vector<coopinv::HeldMove> > keepMoves;
     for (std::map<std::string, ItHandback>::const_iterator h = g_ownHandback.begin(); h != g_ownHandback.end(); ++h)
     {
         if (coopown::HandbackWaiting(h->second.state) == 0) continue;
@@ -49694,6 +49773,9 @@ void InvNetClearAllButWaiting()
         std::map<std::string, LONG>::const_iterator hs = g_invNetHoldSeq.find(h->first);
         if (hs != g_invNetHoldSeq.end()) keepSeq[hs->first] = hs->second;
         if (g_invNetHoldUnsure.count(h->first) != 0) keepUnsure.insert(h->first);
+        if (g_invNetHoldFresh.count(h->first) != 0) keepFresh.insert(h->first);
+        std::map<std::string, std::vector<coopinv::HeldMove> >::const_iterator hm = g_invNetHoldMoves.find(h->first);
+        if (hm != g_invNetHoldMoves.end()) keepMoves[hm->first] = hm->second;
     }
     const std::set<std::string> keepOwed(g_handbackNetOwed);   /* a box whose rows the safety net still owes keeps its baseline and its mark */
     for (std::set<std::string>::const_iterator o = keepOwed.begin(); o != keepOwed.end(); ++o)
@@ -49707,6 +49789,8 @@ void InvNetClearAllButWaiting()
         g_invNetBase[k->first] = k->second;
     g_invNetHoldSeq = keepSeq;
     g_invNetHoldUnsure = keepUnsure;
+    g_invNetHoldFresh = keepFresh;
+    g_invNetHoldMoves = keepMoves;
     g_invNetHoldKeptWaiting += (long long)keep.size();
 }
 void InvNetVisit(::Inventory* inv, unsigned int uid, const std::string& boxKey)
