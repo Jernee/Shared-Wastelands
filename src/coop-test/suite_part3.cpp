@@ -2335,6 +2335,22 @@ void t_inv046_handback_merge()
             Fail("layout: this game's row keeps its cell and the holder's row goes to the first free cell");
     }
 }
+/* inventory-047 (host edits in another player's box): a request about a box this game holds but does not write goes to the owner the
+   drain booked, never to nobody; a landed HOLD or a LAND the writer never answers is timed and given up, never left open for good */
+void t_inv047_host_edits()
+{
+    using namespace coophold;
+    {   /* the target slot (ItemRequestTargetSlot's owner rule) - this game is slot 0, the box's owner slot 1 */
+        if (RequestOwnerSlot(kTsLiveHeld, 1, 0, -1, 0) != 1) Fail("target: the live owner rung names slot 1 - the request goes there");
+        if (RequestOwnerSlot(kTsLiveNone, -1, 1, 1, 0) != 1)
+            Fail("target: no live answer but the drain booked slot 1 as the owner - the request must go to slot 1, not the area rule (-1)");
+        if (RequestOwnerSlot(kTsLiveNone, -1, 0, -1, 0) != -1) Fail("target: no live answer and no owner booked - the area rule decides");
+        if (RequestOwnerSlot(kTsLiveNone, -1, 1, 0, 0) != -1) Fail("target: the booked owner is this game - never a request to itself");
+        if (RequestOwnerSlot(kTsLiveMine, -1, 1, 1, 0) != -1) Fail("target: this game writes the box now - a stale booked owner must not win");
+        if (RequestOwnerSlot(kTsLiveArea, -1, 1, 1, 0) != -1) Fail("target: the live rung steps aside to the area rule - a booked owner must not win");
+        if (RequestOwnerSlot(kTsLiveHeld, 0, 1, 1, 0) != -1) Fail("target: a held answer naming this game itself falls to the area rule, as before");
+    }
+}
 void t_inv2a_net_diff()
 {
     std::vector<coopinv::Slot> base, cur;

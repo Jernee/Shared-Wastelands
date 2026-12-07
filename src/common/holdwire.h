@@ -197,6 +197,20 @@ inline int HoldRoomOk(int available, int openHolds)
     return (available >= openHolds + 2) ? 1 : 0;
 }
 
+/* inventory-047: WHICH GAME A BOX REQUEST GOES TO, by the owner rule (before the area rule). live: the owner rung read now -
+   kTsLiveHeld (another player's game writes it, liveSlot), kTsLiveMine / kTsLiveArea (this game writes it / not player-owned: the
+   area rule decides), kTsLiveNone (the rung gave no answer here - the box not resolved, its position unread, the owner's map stale
+   or unresolved). bookedPeer / bookedSlot: the owner this game last booked for the key (the drain's own verdict, ItOwnKeyNote) when
+   that was another player. Before, kTsLiveNone fell to the area rule, which names nobody when this game holds the area - a
+   request about another player's box then went to the session peer whoever that was. -1 = the area rule decides. */
+const int kTsLiveNone = 0, kTsLiveHeld = 1, kTsLiveMine = 2, kTsLiveArea = 3;
+inline int RequestOwnerSlot(int live, int liveSlot, int bookedPeer, int bookedSlot, int mySlot)
+{
+    if (live == kTsLiveHeld && liveSlot >= 0 && liveSlot != mySlot) return liveSlot;
+    if (live == kTsLiveNone && bookedPeer != 0 && bookedSlot >= 0 && bookedSlot != mySlot) return bookedSlot;
+    return -1;
+}
+
 /* FOLD 2 (H1 / H2, 2026-10-02): A HOLD'S ITEM ON THE GROUND AT ITS BOX. When this game stops writing a box with a hold open on it,
    or a zone write finds no room, the kept item is dropped at the box on the one drop road (announced to every game). d: the drop's
    answer - 1 on the ground: the hold ends; -1 FAULTED: the hold ends too (the item may be on the ground already - never added into

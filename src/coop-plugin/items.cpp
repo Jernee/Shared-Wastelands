@@ -42660,7 +42660,18 @@ int ItemRequestTargetSlot(const ItemRequestMsg& r)
         void* b = ItBoxResolve(r.ownerBoxKey.c_str());
         float pos[3];
         int cls = 0, slot = -1, via = 0;
-        if (b != 0 && ItBoxPosPod(b, pos) != 0 && ItOwnerRungAt(b, pos, &cls, &slot, &via, 1) == kBoxHeld && slot >= 0 && slot != MySlotForWire()) return slot;
+        int live = coophold::kTsLiveNone;
+        if (b != 0 && ItBoxPosPod(b, pos) != 0)
+        {
+            const int v = ItOwnerRungAt(b, pos, &cls, &slot, &via, 1);
+            live = (v == kBoxHeld) ? coophold::kTsLiveHeld : (v == kBoxMine) ? coophold::kTsLiveMine : (v == -1) ? coophold::kTsLiveArea : coophold::kTsLiveNone;
+        }
+        /* inventory-047: no live answer - the owner the drain booked for this key (its boxOwnerUnpaired branch names the same slot),
+           never the area rule, which answers nobody where this game holds the area */
+        int bCls = coopown::kOwnUnreadable, bArea = 0, bSlot = -1;
+        const int booked = (live == coophold::kTsLiveNone && ItOwnKeyRead(r.ownerBoxKey.c_str(), &bCls, &bArea, &bSlot) != 0 && bCls == coopown::kOwnPeer) ? 1 : 0;
+        const int to = coophold::RequestOwnerSlot(live, slot, booked, bSlot, MySlotForWire());
+        if (to >= 0) return to;
     }
     int sx = -1, sy = -1;
     if (ItemKeySector(r.ownerBoxKey, &sx, &sy) == 0) return -1;
