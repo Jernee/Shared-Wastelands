@@ -197,6 +197,25 @@ inline int HoldRoomOk(int available, int openHolds)
     return (available >= openHolds + 2) ? 1 : 0;
 }
 
+/* inventory-047 (host edits in another player's box): THE ASKER'S TIMER ON ONE ROW, each drain. kind 0 HOLD, 1 LAND; landRowOpen: a
+   HOLD's LAND row is open (not done); overdue: coopgshow::RowDue said send; silent: re-asks this row made with no answer of any kind
+   between them. A granted HOLD has no timer (it ends on an event); a landed HOLD whose LAND is open is carried by that LAND. A landed
+   HOLD with no LAND open is timed too - before, it was skipped and sat open for good, its box pending (never re-read) over this
+   copy's change - but it is never sent again: a HOLD after its own LAND is the overtaking order fold 2 guards (HoldPreStep), so at
+   its timeout it is given up at once. A LAND is GIVEN UP after `cap` silent re-asks: the writer never answered, so the box is re-read
+   instead of asking forever (before, a LAND asked forever). A HOLD still on the cursor keeps asking (its drop lands it). */
+const int kAtSkip = 0, kAtWait = 1, kAtAsk = 2, kAtGiveUp = 3;
+const int kSilentAskCap = 6;   /* kHdTimeoutMs apart: about a minute of silence */
+inline int AskRowTimer(int kind, int granted, int landed, int landRowOpen, int overdue, int silent, int cap)
+{
+    if (kind == 0 && granted != 0) return kAtSkip;
+    if (kind == 0 && landed != 0 && landRowOpen != 0) return kAtSkip;
+    if (overdue == 0) return kAtWait;
+    if (kind == 0 && landed != 0) return kAtGiveUp;
+    if (kind == 1 && silent >= cap) return kAtGiveUp;
+    return kAtAsk;
+}
+
 /* inventory-047: WHICH GAME A BOX REQUEST GOES TO, by the owner rule (before the area rule). live: the owner rung read now -
    kTsLiveHeld (another player's game writes it, liveSlot), kTsLiveMine / kTsLiveArea (this game writes it / not player-owned: the
    area rule decides), kTsLiveNone (the rung gave no answer here - the box not resolved, its position unread, the owner's map stale

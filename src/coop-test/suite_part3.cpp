@@ -2350,6 +2350,22 @@ void t_inv047_host_edits()
         if (RequestOwnerSlot(kTsLiveArea, -1, 1, 1, 0) != -1) Fail("target: the live rung steps aside to the area rule - a booked owner must not win");
         if (RequestOwnerSlot(kTsLiveHeld, 0, 1, 1, 0) != -1) Fail("target: a held answer naming this game itself falls to the area rule, as before");
     }
+    {   /* the asker's timer (HdAskTick): kind, granted, landed, landRowOpen, overdue, silent, cap */
+        if (AskRowTimer(0, 1, 0, 0, 1, 0, kSilentAskCap) != kAtSkip) Fail("timer: a granted hold on the cursor has no timer");
+        if (AskRowTimer(0, 1, 1, 1, 1, 0, kSilentAskCap) != kAtSkip) Fail("timer: a granted hold has no timer, landed or not");
+        if (AskRowTimer(0, 0, 0, 0, 1, 0, kSilentAskCap) != kAtAsk) Fail("timer: an unanswered hold on the cursor is asked again (unchanged)");
+        if (AskRowTimer(0, 0, 0, 0, 1, kSilentAskCap + 5, kSilentAskCap) != kAtAsk) Fail("timer: a hold still on the cursor is never given up by the timer");
+        if (AskRowTimer(0, 0, 1, 1, 1, 0, kSilentAskCap) != kAtSkip) Fail("timer: a landed hold whose land is open is carried by that land");
+        if (AskRowTimer(0, 0, 1, 0, 0, 0, kSilentAskCap) != kAtWait) Fail("timer: a landed, unanswered hold with no land open waits for its timeout");
+        if (AskRowTimer(0, 0, 1, 0, 1, 0, kSilentAskCap) != kAtGiveUp)
+            Fail("timer: a landed, unanswered hold with no land open is due at its timeout - given up (never sent after its land), not skipped for good");
+        if (AskRowTimer(1, 0, 0, 0, 0, 0, kSilentAskCap) != kAtWait) Fail("timer: a land not yet overdue waits");
+        if (AskRowTimer(1, 0, 0, 0, 1, 0, kSilentAskCap) != kAtAsk) Fail("timer: an overdue land is asked again with the same id");
+        if (AskRowTimer(1, 0, 0, 0, 1, kSilentAskCap - 1, kSilentAskCap) != kAtAsk) Fail("timer: a land below the silent cap is asked again");
+        if (AskRowTimer(1, 0, 0, 0, 1, kSilentAskCap, kSilentAskCap) != kAtGiveUp) Fail("timer: a land unanswered at the silent cap is given up");
+        if (AskRowTimer(1, 1, 0, 0, 1, kSilentAskCap, kSilentAskCap) != kAtGiveUp) Fail("timer: a land's own grant flag is not a hold's - the cap applies");
+        if (kSilentAskCap < 2) Fail("timer: the silent cap must allow at least one re-ask before giving up");
+    }
 }
 void t_inv2a_net_diff()
 {

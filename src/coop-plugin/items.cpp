@@ -28340,7 +28340,9 @@ const int kHdAHoldSent = 0, kHdAHoldYes = 1, kHdAHoldGone = 2, kHdAHoldPolicy = 
           kHdALandExact = 6, kHdALandElsewhere = 7, kHdALandReask = 8, kHdAPutBackRefused = 9, kHdABoxReasked = 10,
           kHdAAbsorbed = 11, kHdARowsDropped = 12, kHdAUnnameable = 13, kHdALandBack = 14, kHdALandRefused = 15,
           kHdAHoldCountDiffers = 16, kHdALandOtherBox = 17, kHdALandTargetPulled = 18,   /* T-159: landOtherBox, landTargetPulled */
-          kHdALandCleared = 19, kHdALandNotCleared = 20, kHdATakeRecleared = 21, kHdACount = 22;
+          kHdALandCleared = 19, kHdALandNotCleared = 20, kHdATakeRecleared = 21,
+          kHdAGaveUpSilent = 22,   /* inventory-047: a LAND / landed HOLD the writer never answered, ended and its box re-read */
+          kHdACount = 23;
 long long g_hdA[kHdACount];
 /* the writer's - holdServe[...] */
 const int kHdWGranted = 0, kHdWRefGone = 1, kHdWRefWrongItem = 2, kHdWRefShort = 3, kHdWRefNotHolder = 4, kHdWRefPolicy = 5,
@@ -28369,6 +28371,7 @@ struct HdAsk
     ItemRequestMsg rq;        /* the request exactly as sent - asked again under the same id */
     unsigned int sentAt, nextAt, doneAt;
     int tries, waiting;       /* waiting: refused not-writer / busy - asked again at nextAt */
+    int silent;               /* inventory-047: timeouts in a row with no answer of any kind (coophold::AskRowTimer gives up at its cap) */
     int granted, landed;      /* a HOLD: the writer said yes / a LAND for it went out */
     int done;                 /* answered for good; kept kHdDoneKeepMs only to swallow a duplicate answer */
     int split;                /* a HOLD of units off a stack (its LAND back goes onto that stack) */
@@ -28380,7 +28383,7 @@ struct HdAsk
     std::string landBox;      /* T-159: a HOLD - its LAND's target box when that is ANOTHER box the same game writes (empty = the hold's own container) */
     int landClear;            /* a character's LAND: 1 = this copy's drop square was cleared when the writer's placement came before the answer,
                                  2 = that placement named the drop square itself (the drop is kept); the answer then clears nothing */
-    HdAsk() : used(0), id(0u), kind(0), holdId(0u), sentAt(0u), nextAt(0u), doneAt(0u), tries(0), waiting(0), granted(0), landed(0),
+    HdAsk() : used(0), id(0u), kind(0), holdId(0u), sentAt(0u), nextAt(0u), doneAt(0u), tries(0), waiting(0), silent(0), granted(0), landed(0),
               done(0), split(0), reaskBox(0), cursorItem(0), landAnswered(0), landRefused(0), landX(0), landY(0), landUnits(0), landHow(0),
               landReask(0), landClear(0) {}
 };
@@ -29023,6 +29026,7 @@ int HdNoteConfirm(const ItemConfirmMsg& cf)
         }
         return 1;
     }
+    a.silent = 0;   /* inventory-047: the writer answered - only an unbroken silence is given up on */
     const std::string key = (a.rq.ownerUid == 0) ? a.rq.ownerBoxKey : std::string();
     const std::string head = (a.kind == 0) ? "[ITEMS] P105 hold " + N((long long)a.id) : "[ITEMS] P105 land " + N((long long)a.id) + " (hold " + N((long long)a.holdId) + ")";
     const int onCursor = (a.kind == 0) ? HdOnCursor(a.cursorItem) : 0;
@@ -29132,12 +29136,44 @@ void HdAskTick(unsigned int now)
         HdAsk& a = g_hdAsk[i];
         if (a.used == 0) continue;
         if (a.done != 0) { if (now - a.doneAt > kHdDoneKeepMs) a = HdAsk(); continue; }
-        if (a.kind == 0 && (a.granted != 0 || a.landed != 0)) continue;   /* held (no timer - a hold ends on an event), or its land carries on */
+        int landOpen = 0;   /* inventory-047: a landed HOLD is carried by its LAND only while that LAND row is open */
+        if (a.kind == 0 && a.landed != 0)
+            for (int j = 0; j < kHdAskCap && landOpen == 0; ++j)
+                if (g_hdAsk[j].used != 0 && g_hdAsk[j].kind == 1 && g_hdAsk[j].holdId == a.id && g_hdAsk[j].done == 0) landOpen = 1;
         const int due = coopgshow::RowDue(a.waiting == 0 ? 1 : 0, now - a.sentAt, kHdTimeoutMs, (a.waiting != 0 && (int)(now - a.nextAt) < 0) ? 1 : 0);
-        if (due != coopgshow::kRdSend) continue;
+        const int step = coophold::AskRowTimer(a.kind, a.granted, a.landed, landOpen, due == coopgshow::kRdSend ? 1 : 0,
+                                               (a.waiting == 0) ? a.silent : 0, coophold::kSilentAskCap);
+        if (step == coophold::kAtGiveUp)
+        {   /* inventory-047: the writer never answered this put-down work - it ends here (its HOLD / LAND partner with it, so the box is
+               not left pending), anything still on the cursor goes back as a refusal puts it, and the writer's copy is asked for */
+            HdAsk* hold = (a.kind == 0) ? &a : 0;
+            if (a.kind == 1) { const int h = HdAskFind(a.holdId); if (h >= 0 && g_hdAsk[h].kind == 0) hold = &g_hdAsk[h]; }
+            int putBack = 0;
+            if (hold != 0 && hold->done == 0 && HdOnCursor(hold->cursorItem) != 0) { HdGuard g; putBack = P105ReturnPod(); }
+            const std::string key = (a.rq.ownerUid == 0) ? a.rq.ownerBoxKey : std::string();
+            const std::string key2 = a.reaskKey2;
+            const unsigned int hid = (a.kind == 0) ? a.id : a.holdId;
+            for (int j = 0; j < kHdAskCap; ++j)
+                if (g_hdAsk[j].used != 0 && g_hdAsk[j].done == 0 && g_hdAsk[j].kind == 1 && g_hdAsk[j].holdId == hid) HdDone(g_hdAsk[j]);
+            if (hold != 0 && hold->done == 0) HdDone(*hold);
+            HdDone(a);
+            ++g_hdA[kHdAGaveUpSilent];
+            HdSay(std::string(a.kind == 0 ? "[ITEMS] P105 hold " : "[ITEMS] P105 land ") + N((long long)a.id) + (a.kind == 0 ? std::string("") : " (hold " + N((long long)hid) + ")")
+                  + " GAVE UP: " + HdWhere(a.rq) + " - "
+                  + (a.kind == 0 ? std::string("landed, its land no longer open, and the writer never answered the hold (it is not sent after its land); ")
+                                 : "no answer from its writer after " + N((long long)a.silent) + " tries " + N((long long)(kHdTimeoutMs / 1000u)) + " s apart; ")
+                  + (putBack != 0 ? "the cursor item was put back, " : "")
+                  + (key.empty() ? std::string("the writer's next publication of that character settles this copy")
+                                 : std::string("this copy of the box is re-read from the writer"))
+                  + " (gaveUpSilent=" + N(g_hdA[kHdAGaveUpSilent]) + ")");
+            HdAskBox(key);
+            if (!key2.empty() && key2 != key) HdAskBox(key2);
+            continue;
+        }
+        if (step != coophold::kAtAsk) continue;   /* held (no timer - a hold ends on an event), its land carries on, or not due yet */
         if (a.waiting == 0)
         {
-            ++a.tries;
+            ++a.tries; ++a.silent;
             if (a.kind == 0) ++g_hdA[kHdAHoldReask]; else ++g_hdA[kHdALandReask];
         }
         const int sent = HdSendRow(i);
@@ -30056,7 +30092,7 @@ std::string HdReportTokens()
 {
     std::string s = " cursorHold[holdSent,holdYes,holdGone,holdPolicy,holdReask,landSent,landExact,landElsewhere,landReask,putBackRefused,boxReasked,"
                     "absorbedTagged,rowsDroppedLinkEdge,unnameable,landBack,landRefused,holdCountDiffers,landOtherBox,landTargetPulled,landCleared,"
-                    "landNotCleared,takeRecleared]=";
+                    "landNotCleared,takeRecleared,gaveUpSilent]=";
     for (int i = 0; i < kHdACount; ++i) s += (i != 0 ? "," : "") + N(g_hdA[i]);
     s += " holdServe[granted,refGone,refWrongItem,refShort,refNotHolder,refPolicy,refBusy,repeatAnswered,landPlaced,landMerged,landSwapped,"
          "landElsewhere,landKept,landNoHold,backSession,backEdge,backTeardown,parkedPlaced,backNotWriter,published,publishFailed,"
