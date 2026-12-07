@@ -230,6 +230,14 @@ inline int RequestOwnerSlot(int live, int liveSlot, int bookedPeer, int bookedSl
     return -1;
 }
 
+/* inventory-047: A LONE CHANGE TO A BOX ANOTHER PLAYER'S GAME WRITES (no request form: a merge, a split, an add or a remove with no
+   other half). 1 = it rides a HOLD / LAND of ours already open on that box, whose writer is known (the drag it came with - the writer
+   applies the drop, and the box is re-read once that request is answered); 0 = nothing carries it (dropped, the box re-asked). */
+inline int LoneChangeRides(int requestOpen, int ownerSlot)
+{
+    return (requestOpen != 0 && ownerSlot >= 0) ? 1 : 0;
+}
+
 /* FOLD 2 (H1 / H2, 2026-10-02): A HOLD'S ITEM ON THE GROUND AT ITS BOX. When this game stops writing a box with a hold open on it,
    or a zone write finds no room, the kept item is dropped at the box on the one drop road (announced to every game). d: the drop's
    answer - 1 on the ground: the hold ends; -1 FAULTED: the hold ends too (the item may be on the ground already - never added into

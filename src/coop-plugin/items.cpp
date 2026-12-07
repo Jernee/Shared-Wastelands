@@ -9307,7 +9307,8 @@ int ItAreaVerdictAt(const float* pos, int forBox)
    not touched: doors, restock and the zone road stay on the area rule. */
 long long g_ownRungMine = 0, g_ownRungHeld = 0, g_ownAbsentArea = 0, g_ownUnreadable = 0, g_ownLegacyPeer = 0,
           g_boxOwnerUnpaired = 0, g_ownOpenLocal = 0, g_liftPlayerBox = 0, g_ownViaHost = 0, g_ownShared = 0,
-          g_ownNone = 0, g_ownLootShowSkipped = 0, g_ownLines = 0, g_ownUnpairedLines = 0;
+          g_ownNone = 0, g_ownLootShowSkipped = 0, g_ownLines = 0, g_ownUnpairedLines = 0,
+          g_boxOwnerRides = 0;   /* inventory-047: a lone change to another player's box carried by an open P105 request (not dropped) */
 volatile LONG64 g_ownOffMain = 0;
 int g_ownVerdictByOwner = 0;    /* 1 = the last main-thread ItBoxVerdict was decided by the owner rung */
 int g_ownVerdictSlot = -1;      /* ... and the owner's slot then */
@@ -32545,16 +32546,25 @@ void ItemsTickDrain()
             else if (v == kBoxHeld && s_own[k] != 0)
             {
                 /* inv4 P2 (design site 2): another player's box while its owner's game is here - that game writes it;
-                   a lone merge / split / add cannot be requested, so it is dropped as before, booked apart */
-                ++g_boxOwnerUnpaired;
+                   a lone merge / split / add cannot be requested (a request names two halves), so its record is never published here.
+                   inventory-047: with a HOLD / LAND of ours open on the box (the drag this change came with, sent to that slot -
+                   ItemRequestTargetSlot's owner rule) the change rides it: the writer applies the drop, and the re-ask below waits
+                   for that answer (ItBoxHasPendingMoves). Only a change nothing carries is booked boxOwnerUnpaired. */
+                const int rides = coophold::LoneChangeRides(HdBoxPending(cur.boxKey), s_ownSlot[k]);
+                if (rides != 0) ++g_boxOwnerRides; else ++g_boxOwnerUnpaired;
                 if (const int sw_qd = QuietLogDecide(&s_rlOwnUnpairedLines, "[ITEMS] box", LogKeyOf(cur.boxKey), LogKeyText(cur.boxKey)))
                 {
                     ++g_ownUnpairedLines;
                     RateLogOut(sw_qd, "[ITEMS] box '" + std::string(cur.boxKey) + "' op=" + N((long long)cur.op) + " belongs to player slot"
-                             + N((long long)s_ownSlot[k]) + ", whose game is here and writes it - this lone change is not sent (boxOwnerUnpaired)");
+                             + N((long long)s_ownSlot[k]) + ", whose game is here and writes it - "
+                             + (rides != 0 ? std::string("this change rides the P105 request open on that box (its writer applies the drop;"
+                                                         " the box is re-read after the answer) (boxOwnerRides)")
+                                           : std::string("a lone change with no request open on that box: not sent, the writer's copy is"
+                                                         " asked for (boxOwnerUnpaired)")));
                 }
-                ItBoxTraceDrop(cur, "a lone change to another player's box, whose game is here and writes it (boxOwnerUnpaired)");
-                ItDropReask(cur.boxKey, kDropReaskOwnerLone);   /* T-608 / T-534: our copy is apart now - its writer is asked */
+                ItBoxTraceDrop(cur, rides != 0 ? "a change to another player's box riding an open P105 request to its writer (boxOwnerRides)"
+                                               : "a lone change to another player's box, whose game is here and writes it (boxOwnerUnpaired)");
+                ItDropReask(cur.boxKey, kDropReaskOwnerLone);   /* T-608 / T-534: our copy is apart now - its writer is asked (after any open request) */
             }
             else if (v == kBoxHeld) { ++g_boxUnpaired; /* PROBE P145 BEGIN */ ItP145BoxDropSay(cur); /* PROBE P145 END */ ItDropReask(cur.boxKey, kDropReaskLone); ItBoxTraceDrop(cur, "a lone change to a box another game writes (boxUnpaired)"); }
             else if (v == kBoxNoNotebook)
@@ -42219,11 +42229,11 @@ std::string ItemsDetail()
          + N(g_boxPublishedRemove) + ","
          + N(g_boxApplyNotHolder) + "," + N(g_boxNobodyYet) + "," + N(g_boxResolveWalks) + ","
          + N(g_boxHeldRestale) + "," + N(g_boxTeardownSkipped)
-         + " itemOwner[rungMine,rungHeld,absentArea,unreadable,legacyPeer,ownerUnpaired,openOwnerLocal,liftPlayerBox,viaHost,shared,none,offMain,lootShowSkipped,lines]="
+         + " itemOwner[rungMine,rungHeld,absentArea,unreadable,legacyPeer,ownerUnpaired,openOwnerLocal,liftPlayerBox,viaHost,shared,none,offMain,lootShowSkipped,lines,ownerRides]="
          + N(g_ownRungMine) + "," + N(g_ownRungHeld) + "," + N(g_ownAbsentArea) + "," + N(g_ownUnreadable) + ","
          + N(g_ownLegacyPeer) + "," + N(g_boxOwnerUnpaired) + "," + N(g_ownOpenLocal) + "," + N(g_liftPlayerBox) + ","
          + N(g_ownViaHost) + "," + N(g_ownShared) + "," + N(g_ownNone) + "," + N((long long)g_ownOffMain) + ","
-         + N(g_ownLootShowSkipped) + "," + N(g_ownLines)
+         + N(g_ownLootShowSkipped) + "," + N(g_ownLines) + "," + N(g_boxOwnerRides)
          + " itemRcGive[rows,give,take,pieces,back,backFailed,refusedFull,none,notMoved,fellBack,ground,refusedOffMain,flushed,unitsLeft]="
          + N(g_rcGiveN[kRcRows]) + "," + N(g_rcGiveN[kRcGive]) + "," + N(g_rcGiveN[kRcTake]) + "," + N(g_rcGiveN[kRcPiece])
          + "," + N(g_rcGiveN[kRcBack]) + "," + N(g_rcGiveN[kRcBackFailed]) + "," + N(g_rcGiveN[kRcRefusedFull]) + "," + N(g_rcGiveN[kRcNone])

@@ -2366,6 +2366,11 @@ void t_inv047_host_edits()
         if (AskRowTimer(1, 1, 0, 0, 1, kSilentAskCap, kSilentAskCap) != kAtGiveUp) Fail("timer: a land's own grant flag is not a hold's - the cap applies");
         if (kSilentAskCap < 2) Fail("timer: the silent cap must allow at least one re-ask before giving up");
     }
+    {   /* the drain's lone change to another player's box */
+        if (LoneChangeRides(1, 1) != 1) Fail("lone change: a request open on the box, owner slot 1 - it rides that request (boxOwnerRides)");
+        if (LoneChangeRides(0, 1) != 0) Fail("lone change: no request open - dropped and re-asked (boxOwnerUnpaired)");
+        if (LoneChangeRides(1, -1) != 0) Fail("lone change: no owner slot known - dropped and re-asked (boxOwnerUnpaired)");
+    }
 }
 void t_inv2a_net_diff()
 {
