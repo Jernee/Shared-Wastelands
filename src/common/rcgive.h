@@ -636,11 +636,45 @@ inline const char* ClickGateName(int g)
      kDbLost  - a give whose stack is gone (the last unit left as itself and nothing in the box holds it) - said as an ERROR;
      kDbNone  - anything else: a take (nothing of ours was lowered; our side's own changes keep their road), a change seen in the box
                 (another road has it, or it reaches the drain's lone-change arm, which says so), or a box this game writes. */
-const int kDbNone = 0, kDbRaise = 1, kDbLost = 2;
+/* inventory-049 fourth pass: A TAKE ROW THAT IS NOT A JOB MUST NOT STAND EITHER. Before, a take was kDbNone here: "said but not
+   undone". clickOnOurs: a change of the click's own item rang on our character inside the row's window (a not-a-job reason other than
+   "no change": another row at its turn, the source cap):
+     kDbReask  - nothing of the click reached our character: only this game's copy of the box moved (a raw write lowered its stack,
+                 or the last unit left it). That copy is re-read from its writer, which still holds the item: the take is undone;
+     kDbStands - the click's units are on our character and no request names them: said as an ERROR (a duplicate is possible). The
+                 job builder gives a held-box row another free turn of its own (ItRcGiveJobBuild), so only the source cap lands here.
+   A take that cannot be recorded never moves (ClickGate, before the engine). */
+const int kDbNone = 0, kDbRaise = 1, kDbLost = 2, kDbReask = 3, kDbStands = 4;
+inline int DroppedTakeBack(int heldBox, int clickOnOurs)
+{
+    if (heldBox == 0) return kDbNone;
+    return (clickOnOurs != 0) ? kDbStands : kDbReask;
+}
+/* give: as before. A take (give 0): DroppedTakeBack - dstSeen then counts the click's own changes on our character. */
 inline int DroppedRowBack(int heldBox, int give, int dstSeen, int srcStill, int units)
 {
-    if (heldBox == 0 || give == 0 || dstSeen != 0 || units <= 0) return kDbNone;
+    if (give == 0) return DroppedTakeBack(heldBox, dstSeen);
+    if (heldBox == 0 || dstSeen != 0 || units <= 0) return kDbNone;
     return (srcStill != 0) ? kDbRaise : kDbLost;
 }
+
+/* inventory-049 fourth pass: A TAKE'S BOX REMOVAL RIDES THE TAKE'S OWN REQUEST. A right-click take is a T-164 take request
+   (ItCrossTransfer dir 0, the "T-1260 take ... from uid 0" line). Its answer is the settle. A change to that box arriving at the
+   drain's owner lone-change arm was booked "a lone change with no request open on that box" (boxOwnerUnpaired) because the arm
+   counted only a P105 HOLD / LAND (coophold::LoneChangeRides). It then went into the Arrange batch. op: the change's op (1 removed,
+   2 a count change, 3 a split off); fell: a count change that lowered the stack; takeOpen: a take of ours on that box is unanswered,
+   or answered yes and waiting for the writer's own change (the T-338 await row); same: the change names that take's item (its
+   record, or its cell). 1 = it rides: not booked unpaired, not journalled into the batch (the writer's answer to the take is its
+   only request), the box re-read after that answer. Not a removal, or no such take: 0 (the arm as before). */
+inline int TakeRemovalRides(int op, int fell, int takeOpen, int same)
+{
+    const int removal = (op == 1 || op == 3 || (op == 2 && fell != 0)) ? 1 : 0;
+    return (removal != 0 && takeOpen != 0 && same != 0) ? 1 : 0;
+}
+
+/* inventory-049 fourth pass: THE QUICK TRANSFER'S LINE BUDGET, one per kind of line: its first 20, then every 100th. The routine
+   "recorded" line has one counter and each failure kind (each refusal reason, not a job, put back, lost, escaped, rides) has its own.
+   Before, they all shared one, so twenty routine records silenced every refusal after them. n: that kind's count with this line. */
+inline int SayNth(long long n) { return (n <= 20 || (n % 100) == 0) ? 1 : 0; }
 
 }   /* namespace rcgive */

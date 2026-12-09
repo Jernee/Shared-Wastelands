@@ -9466,8 +9466,14 @@ void t_inv049_quick_transfer()
         if (DroppedRowBack(1, 1, 0, 1, 5) != kDbRaise) Fail("back: a give with nothing in the box - the units go back onto our stack");
         if (DroppedRowBack(1, 1, 0, 0, 1) != kDbLost) Fail("back: our stack gone and nothing in the box - said lost");
         if (DroppedRowBack(1, 1, 3, 1, 5) != kDbNone) Fail("back: changes seen in the box - their own road (not raised twice)");
-        if (DroppedRowBack(1, 0, 0, 1, 5) != kDbNone || DroppedRowBack(0, 1, 0, 1, 5) != kDbNone || DroppedRowBack(1, 1, 0, 1, 0) != kDbNone)
-            Fail("back: a take, a box this game writes, no units - nothing");
+        if (DroppedRowBack(0, 1, 0, 1, 5) != kDbNone || DroppedRowBack(1, 1, 0, 1, 0) != kDbNone || DroppedRowBack(0, 0, 0, 1, 5) != kDbNone)
+            Fail("back: a box this game writes, no units - nothing");
+        /* fourth pass: a take that is not a request does not stand either (the asymmetry was the bug) */
+        if (DroppedRowBack(1, 0, 0, 0, 5) != kDbReask || DroppedTakeBack(1, 0) != kDbReask)
+            Fail("back: a take whose units never rang on our character - this copy of the box is undone (re-read from its writer)");
+        if (DroppedRowBack(1, 0, 1, 0, 5) != kDbStands || DroppedTakeBack(1, 1) != kDbStands)
+            Fail("back: a take whose units are on our character with no request - said as standing (ERROR), never silent");
+        if (DroppedTakeBack(0, 1) != kDbNone || DroppedTakeBack(0, 0) != kDbNone) Fail("back: a take from a box this game writes - its own road");
         /* inside a pack, or a count that does not add up (a split the row did not see): the drain's back road, not a request */
         Piece pc[4];
         int count = 0, uncounted = 0;
@@ -9481,6 +9487,23 @@ void t_inv049_quick_transfer()
         const int other[1] = { 0 };
         if (Decide(3, 1, 0, pc, count, other) != kBack) Fail("back: another record in the destination - back");
     }
+    /* 5. fourth pass: the take's own request carries the box's removal (the cactus) */
+    {
+        using namespace rcgive;
+        /* a take with a live request (unanswered, or yes and awaiting the writer's change): the removal rides it */
+        if (TakeRemovalRides(1, 0, 1, 1) != 1) Fail("take: the last unit's removal rides the open take");
+        if (TakeRemovalRides(2, 1, 1, 1) != 1 || TakeRemovalRides(3, 0, 1, 1) != 1) Fail("take: a stack lowered / split off rides the open take");
+        /* no request: the lone arm as before (the click with no request form was refused at the gate, never made) */
+        if (TakeRemovalRides(1, 0, 0, 0) != 0 || TakeRemovalRides(1, 0, 1, 0) != 0) Fail("take: no take of that item on the box - a lone change");
+        if (TakeRemovalRides(0, 0, 1, 1) != 0 || TakeRemovalRides(2, 0, 1, 1) != 0) Fail("take: an add or a rise is not the take's removal");
+        if (ClickGate(1, kQsTake, 0, 1, 1) != kQgUnread || ClickGate(1, kQsTake, 1, 0, 1) != kQgRowFull)
+            Fail("take: a take that cannot be recorded (no request form) is refused before the engine moves it");
+        /* the line budget: one per kind - twenty routine lines never silence a refusal */
+        long long routine = 0, refusals = 0;
+        for (int i = 0; i < 25; ++i) SayNth(++routine);
+        if (SayNth(++refusals) != 1) Fail("budget: the first refusal after 25 routine lines is said");
+        if (SayNth(20) != 1 || SayNth(21) != 0 || SayNth(100) != 1 || SayNth(101) != 0) Fail("budget: first 20, then every 100th");
+    }
 }
 /* inventory-049: A STUCK ASK MUST NOT STARVE A BOX - the row's wall clock (coophold::AskRowStuck) over the silent give-up
    (AskRowTimer), and the box's record let in at once (coopbrec::BoxLiveStuckRelease over BoxLiveChoice). */
@@ -9490,11 +9513,22 @@ void t_inv049_stuck_ask()
     const unsigned int cap = kAskOpenCapMs;
     if (cap < 30000u || cap > 120000u) Fail("clock: the cap is under a minute or two, above a few re-asks");
     /* 1. the rule */
-    if (AskRowStuck(1, 0, 0, cap - 1, cap) != 0 || AskRowStuck(0, 0, 0, 0, cap) != 0) Fail("clock: under the cap - kept");
-    if (AskRowStuck(1, 0, 0, cap, cap) != 1) Fail("clock: a LAND open the cap - ended");
-    if (AskRowStuck(0, 0, 1, cap, cap) != 1) Fail("clock: a HOLD never granted, item on the cursor - ended (the cursor item goes back)");
-    if (AskRowStuck(0, 1, 1, cap * 10u, cap) != 0) Fail("clock: a granted HOLD still on the player's cursor - kept (the drop lands it)");
-    if (AskRowStuck(0, 1, 0, cap, cap) != 1) Fail("clock: a granted HOLD no longer on the cursor - ended (it had no timer)");
+    if (AskRowStuck(1, 0, 0, 0, cap - 1, cap) != 0 || AskRowStuck(0, 0, 0, 0, 0, cap) != 0) Fail("clock: under the cap - kept");
+    if (AskRowStuck(1, 0, 0, 0, cap, cap) != 1) Fail("clock: a LAND open the cap - ended");
+    if (AskRowStuck(0, 0, 1, 0, cap, cap) != 1) Fail("clock: a HOLD never granted, item on the cursor - ended (the cursor item goes back)");
+    if (AskRowStuck(0, 1, 1, 0, cap * 10u, cap) != 0) Fail("clock: a granted HOLD still on the player's cursor - kept (the drop lands it)");
+    if (AskRowStuck(0, 1, 0, 0, cap, cap) != 1) Fail("clock: a granted HOLD no longer on the cursor - ended (it had no timer)");
+    /* fourth pass, BLOCKER 1: held on the cursor 45 s, then dropped - the HOLD is granted, off the cursor, its LAND just opened: kept */
+    if (AskRowStuck(0, 1, 0, 1, cap, cap) != 0 || AskRowStuck(0, 1, 0, 1, cap * 10u, cap) != 0) Fail("clock: a granted HOLD whose LAND is open - kept (the LAND has its own clock)");
+    if (AskRowStuck(0, 1, 0, 0, cap, cap) != 1) Fail("clock: granted, no LAND open, not on the cursor, 45 s - ended");
+    if (AskRowStuck(0, 0, 0, 1, cap, cap) != 1) Fail("clock: an ungranted HOLD - landOpen does not keep it");
+    if (AskRowStuck(1, 0, 0, 1, cap, cap) != 1) Fail("clock: a LAND open the cap - ended (landOpen is a HOLD's exception only)");
+    /* fourth pass, BLOCKER 2: the age is wrap-safe - a row opened one tick after the sweep read `now` is 0 s old, not 49 days */
+    if (AskOpenMs(1, 1001u, 1000u) != 0u || AskRowStuck(1, 0, 0, 0, AskOpenMs(1, 1001u, 1000u), cap) != 0) Fail("clock: a row opened one tick ahead of now - not stuck");
+    if (AskOpenMs(1, 0xFFFFFFF0u, 0xFFFFFFF0u) != 0u || AskRowStuck(0, 0, 0, 0, AskOpenMs(1, 0xFFFFFFF0u, 0xFFFFFFF0u), cap) != 0) Fail("clock: opened this tick - not stuck");
+    if (AskOpenMs(1, 0u, 0u) != 0u || AskOpenMs(1, 0u, cap) != cap) Fail("clock: an openedAt of 0 is a real reading (no clamp)");
+    if (AskOpenMs(0, 0u, cap * 3u) != 0u) Fail("clock: a row whose clock never started - 0");
+    if (AskOpenMs(1, 0xFFFFFF00u, 0xFFFFFF00u + cap) != cap) Fail("clock: across the GetTickCount wrap - the true age");
     /* 2. a writer that answers busy on every re-ask: `silent` is reset at each answer, so the silent give-up never comes; the clock does */
     {
         const unsigned int every = 3000u;
@@ -9507,7 +9541,7 @@ void t_inv049_stuck_ask()
             if (a == kAtGiveUp) gaveUp = 1;
             ++silent;      /* re-asked ... */
             silent = 0;    /* ... and answered busy */
-            if (AskRowStuck(1, 0, 0, t, cap) != 0) ended = 1;
+            if (AskRowStuck(1, 0, 0, 0, t, cap) != 0) ended = 1;
         }
         if (gaveUp != 0) Fail("clock: the silent give-up fired on a row that is answered");
         if (ended == 0 || t < cap || t > cap + every) Fail("clock: the busy-answered LAND ends at the cap");

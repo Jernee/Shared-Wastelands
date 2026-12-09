@@ -237,13 +237,27 @@ inline int AskRowTimer(int kind, int granted, int landed, int landRowOpen, int o
    BoxLiveChoice) - the writer's record never went in (Iron Refinery IV, held=request-open for minutes). A granted HOLD with no LAND
    has no timer at all. Every open row now ends once it has been open `capMs` (openMs: since it was first sent; re-asks keep the
    same id and do not restart it), answered or not, with one exception: a granted HOLD whose item is still on this player's cursor
-   (the player is still carrying it - its drop lands it, an escape puts it back). 1 = give it up now, as the silent give-up does. */
+   (the player is still carrying it - its drop lands it, an escape puts it back). 1 = give it up now, as the silent give-up does.
+   inventory-049 fourth pass: and a granted HOLD whose LAND row is open (landOpen, the same test AskRowTimer's landRowOpen reads) -
+   the drop has happened, the cursor is clear, and that LAND carries its own clock. Before, holding the item 45 s and then dropping
+   it ended the HOLD on the next tick, and the 0 s old LAND with it: a valid drop was aborted. */
 const unsigned int kAskOpenCapMs = 45000u;
-inline int AskRowStuck(int kind, int granted, int onCursor, unsigned int openMs, unsigned int capMs)
+inline int AskRowStuck(int kind, int granted, int onCursor, int landOpen, unsigned int openMs, unsigned int capMs)
 {
     if (openMs < capMs) return 0;
     if (kind == 0 && granted != 0 && onCursor != 0) return 0;
+    if (kind == 0 && granted != 0 && landOpen != 0) return 0;
     return 1;
+}
+/* inventory-049 fourth pass: HOW LONG A ROW HAS BEEN OPEN, wrap-safe. opened: the row's clock was started (HdAskOpenedNote); openedAt:
+   GetTickCount then; now: the tick's own reading, which may have been taken BEFORE the row was opened (HdTick reads it once, then
+   HdQueueTick sends rows). A plain `now - openedAt` was then ~4.29e9 and the row died the tick it was born. A negative age is 0;
+   GetTickCount's own wrap (49.7 days) still reads as the true age, since it is a signed difference of two close readings. */
+inline unsigned int AskOpenMs(int opened, unsigned int openedAt, unsigned int now)
+{
+    if (opened == 0) return 0u;
+    const int age = (int)(now - openedAt);
+    return (age < 0) ? 0u : (unsigned int)age;
 }
 
 /* inventory-047: WHICH GAME A BOX REQUEST GOES TO, by the owner rule (before the area rule). live: the owner rung read now -
