@@ -1,184 +1,179 @@
 # inventory-048: Arrange in another player's container snaps back
 
-Branch `inventory-048`, on top of `inventory-047`. Three code commits:
+Branch `inventory-048`, on top of `inventory-047`.
 
 | commit | concern |
 |---|---|
-| `9124b8e` | the pure decision: `coopinv::ArrangeMerge` (+ `ArrangeUnitsOff`, `ArrangeLive`, `ArrangeApplies`) and `t_inv048_arrange` |
-| `dd6eb98` | the drain journals this game's in-box changes on a box another game writes; an ordinary answer is merged over them |
-| `72cbb24` | one bulk-change line per box per drain (journalled or dropped) |
+| `9124b8e` | first pass, pure: `coopinv::ArrangeMerge` (+ `ArrangeUnitsOff`, `ArrangeLive`, `ArrangeApplies`) and `t_inv048_arrange` |
+| `dd6eb98` | first pass: the drain journals this game's in-box changes on a box another game writes; an ordinary answer is merged over them |
+| `72cbb24` | first pass: one bulk-change line per box per drain |
+| `c078f39` | second pass: **the arrangement goes to the writer** as one HOLD + LAND batch per box; the review's findings fixed |
+| (this commit) | second pass: this file |
 
-No protocol change: no new message, field or trailer, and the protocol versions are unchanged. `combat.cpp` is untouched. The
+The second pass is added on top. Nothing is amended.
+
+No protocol change: no new message, field or trailer, and the protocol versions are unchanged. The batch is made of the
+`ITEM_REQUEST` HOLD (dir 2) and LAND (dir 3) messages that a drag inside a box already sends. `combat.cpp` is untouched. The
 hand-back merge (`HandbackMerge`, `HandbackMergeHeld`, `HandbackRows`, `HandbackLayout`) is unchanged. `ItHandbackMergeBuild`
-has a new optional last argument; with it absent, the function runs the same code in the same order as before.
+with no `arrange` argument runs the same code in the same order as before. Only the writer publishes the box record: this game
+sends requests, never a box move or a record.
 
 ## The report
 
 The host (slot 0) pressed **Arrange** in slot 1's Storage Chest (`1459-gamedata.base`, `box.29.37.#47cfcf7e…`). The items
-reordered and then snapped back at once, with the window still open. The log at 714.402 shows two HOLD + LAND pairs, one HOLD
-with no LAND logged, and lone `op=1` / `op=0` lines that ride the open request (`boxOwnerRides`), followed by
-`3 more lines like this … were not written`. Then:
+reordered, then snapped back at once with the window still open. The log at 714.402 shows two HOLD + LAND pairs, one HOLD with no
+LAND logged, and lone `op=1` / `op=0` lines riding the open request (`boxOwnerRides`). Then came
+`[PARITY] open answer … status=contents items=24` at 714.576 and `answer already here … not swapped` at 714.620.
 
-- `[PARITY] open answer … status=contents items=24` at 714.576;
-- `answer already here … not swapped` at 714.620.
+## What now happens, end to end
 
-Nothing was refused.
+1. **Press Arrange.** Kenshi's Arrange reaches the drain through the four hooked seams (`InventorySection::_addItem`,
+   `removeItem`, `InventoryItemBase::addQuantity`, `Inventory::takeItemOut`). Per moved item that is a REMOVE + ADD of one object
+   (the drain's one-tick shape, `s_hd`). Per stack merge it is a REMOVE of the consumed stack plus a count rise on the surviving
+   one (lone changes).
+2. **The moves are worked out** (`coopinv::ArrangeSends`, at the drain's end, per box). The drain lists every in-box change of
+   the box: the one-tick pairs, which are **held back** from their ring turn, and the lone changes. Per object, its first cell
+   and its last cell are compared:
 
-## What the engine does (question 1: does Arrange reach the mod?)
+   | shape in the drain | sent as |
+   |---|---|
+   | an object removed first and added last (however many times it went round) | HOLD at its first cell, LAND placed at its last |
+   | an object only removed, plus a count rise on an object still in the box (stack merge) | HOLD at the gone stack's cell, LAND **merged** onto the risen stack's last cell |
+   | an object only removed, plus an object only added, same record and count (a re-add) | HOLD at the old cell, LAND placed at the new |
+   | a move that ends where it began | nothing (covered) |
+   | anything else: a split, a count fall, a lone add or remove (Shift+Right-Click), an unnamed record | **not sent** (no request form), journalled as before |
 
-**Yes.** There are no decomp notes in this tree (`docs/decomp_*` and `decomp_*.txt` do not exist), so this is read from the hooks
-and the log, not from a disassembly of the button.
+   A remove reads no fields, so a gone stack is named by its pair. A count rise is named from the live box at the stack's
+   **last** cell, not the cell where the rise rang. Ring pointers are compared only, never read.
+3. **The moves are sent as one batch** (`ItArrangeSendFlush`). Every HOLD goes first, then every placement's LAND, then every
+   merge's LAND. The writer lifts every moved item before it puts any down, so each LAND finds its cell empty and lands
+   `where=exact`. Sent one by one, as the one-tick moves went before, a LAND whose cell the next item still filled landed back
+   on its old cell (`coophold::LandPlan`: `kLpOld`). That was part of the snap back.
+   - The batch goes whole or not at all (`coophold::BatchRoomOk`). The request table needs 2 rows per move, and the batch is
+     capped at **24 moves** because the writer's hold table (32) must take every HOLD at once.
+   - A batch that does not fit is **not sent**. Its one-tick moves then go one by one, exactly as before this branch (no worse
+     than 0.4.7), its lone changes stay on this copy only, and the bulk line is an error line (`BATCH NOT SENT`).
+4. **The writer applies them.** `HdServeHold` checks the record at each old cell, lifts the item and publishes the removal.
+   `HdServeLand` places or merges the item at the new cell and publishes that. Both publications are tagged, so this game absorbs
+   them, and every other game applies them. The writer's own box record now holds the new layout.
+5. **This copy keeps its cells until the writer answers.** Every sent LAND is linked to its record (`ItArrangeLandLink`).
+   - While a LAND is out, the box's answers wait anyway (`ItBoxHasPendingMoves`). An answer that still gets through is merged
+     over the journal: this game's cells, the writer's counts.
+   - A LAND answered `exact` keeps its record (`coophold::LandKeptExact`).
+   - A LAND **refused**, **landed elsewhere** (`old` / `free` / `kept`) or **given up** takes its record out of the journal
+     (`coopinv::ArrangeDropRecord`). The writer's cell for that record then stands, and the box is re-read (the existing
+     `kAnReaskBox`).
+   - The last LAND answered, with nothing unsent: the journal **ends**.
+6. **The layout persists across a reopen.** The next answer, from the drop re-ask or from reopening the chest, is the writer's
+   box. It already has this game's cells, so it is either `answer already here` or a swap that lays the same layout.
 
-- The mod sees box changes only through `InventorySection::_addItem` 0x748BE0, `InventorySection::removeItem` 0x748EE0,
-  `InventoryItemBase::addQuantity` 0x75D6E0 and `Inventory::takeItemOut` 0x749E10 (`InstallItems`). Arrange has no hook of its
-  own.
-- The 714.402 drain contains exactly what those hooks produce for a rearrangement:
-  - a REMOVE + ADD of one object inside one box gives the one-tick shape (`s_hd`), which `HdOneTick` sends as HOLD + LAND;
-  - every other entry is a lone op 0 / 1 / 2 (the `boxOwnerRides` lines). A stack merge rings op 1 + op 2. A re-add of a
-    different object rings op 0.
-- So Arrange goes through the seams the mod already hooks. A separate seam to hook is **not** needed.
+The journal now covers only the window between sending and the writer's answer (`coopinv::ArrangeLive`: live while a LAND is
+out). The 30 s window is kept **only** for changes that went to no request, as in the first pass.
 
-One thing is not settled: whether Arrange ever moves an item without ringing any of the four hooks, for example by rewriting a
-grid cell directly. The new bulk line (below) answers this in the next run. If its op counts are well below the number of items
-that visibly moved, there is a silent path. The place to look then is whatever the Arrange button's handler calls on the
-`InventorySection`.
+## The review's findings (Gemini 4 Neon, and the user's decisive one)
 
-## What was wrong (questions 2 and 3)
-
-The brief's hypothesis was half right.
-
-1. **The in-box ops were not journalled.**
-   - The hand-back journal (`InvNetHoldMove`) is fed only in the drain's `kBoxNoAnswer` arm, while a hand-back or the stored
-     record's apply waits. It never sees a box another game writes.
-   - The lone ops ride the open request in the log line only. They are **never sent**: a lone change has no request form, and
-     047 left that as is. The writer therefore never had them.
-2. **The swap did not consult any journal at all.**
-   - `ItHandbackMergeBuild` returned 0 at its first line for anything but a hand-back's answer or the stored record's apply.
-   - So an ordinary answer is a **plain swap**: every item out, the writer's rows in, and a window refresh. A plain swap that
-     succeeds writes **no line**.
-   - The sequence was:
-     1. the riding ops queued `ItDropReask(kDropReaskOwnerLone)`;
-     2. once the HOLD / LAND rows were answered, `ItBoxHasPendingMoves` went to 0 and the re-ask went out;
-     3. the 714.576 answer was swapped in silently: the snap back;
-     4. a second answer (the window's own ask, or a LAND answered off its cell, which re-asks the box through `kAnReaskBox`) found
-        the box already equal at 714.620.
-3. **The merge's inputs could already represent the move.** `coopinv::HeldMove` carries section, cell, record and units, and the
-   box is its map key. No new type was needed, only a decision that does not use a baseline.
-
-## What changed
-
-### The journal (`items.cpp`, beside `ItHandbackMergeBuild`)
-
-`ItArrangeNote` is called from the drain for every change of this game's on a box another game writes:
-
-- both halves of a one-tick HOLD + LAND when source and target are the **same** box (`kArrRoadOneTick`);
-- the owner's lone arm (`kBoxHeld`, another player's box whose game is here) (`kArrRoadOwner`);
-- the area's lone arm (`kBoxHeld`, a world box another game holds) (`kArrRoadArea`).
-
-Each change becomes a `HeldMove` keyed by box. Its record comes from the entry, from this drain's ADD of the same object
-(`ItDrainSidHint`, the same lookup the held arm uses), or, for an op 2 or op 3, from the stack still at the cell.
-
-| limit | value | what happens past it |
-|---|---|---|
-| changes per box | 256 | the journal is marked over its cap, and no answer is merged over it |
-| boxes | 32 | the oldest journal is evicted, said |
-| journal life | 30 s after the last change | the journal ends, said at the next answer |
-
-A change inside a pack is not journalled, and is counted. The journal is cleared at world teardown.
-
-### The merge (`coopinv::ArrangeMerge`, `invnet.h`)
-
-- A record that a journalled move touched keeps **this game's rows at this game's cells**.
-- **Every count is the holder's**: this game's rows of a touched record are trimmed or grown to the holder's units
-  (`HandbackRows`), so a record that only changed cell is one row, never two.
-- A record that no move touched is the holder's rows. The existing `HandbackLayout` moves such a row only off a cell this game's
-  rows hold.
-- A move whose record could not be named touches nothing.
-
-Because counts always follow the writer, a lone add the writer never had (a Shift+Right-Click into the chest, the 527.883 steel
-bars) is still not made on this copy. It is named instead (`ArrangeUnitsOff`). That loss is a separate defect and is unchanged
-here.
-
-### The answer (`ItParityApply`)
-
-`ItArrangeFor` decides the answer's road (`coopinv::ArrangeApplies`): no hand-back waiting, not the stored record's apply, no live
-pull, no rows owed to the safety net, and a live journal. When it says merge, `ItHandbackMergeBuild` builds the merged box from
-the journal. The existing layout check, merged swap (with its put-back on a failed remove) and window refresh then run. Unlike a
-hand-back:
-
-| case | what happens |
+| finding | what was done |
 |---|---|
-| the merge succeeds | no safety-net baseline is set, no rows are owed, `ItHandbackApplied` is called as for a plain swap, and **nothing is published** (only the writer writes the box record) |
-| the merge cannot be built (`-2`) | the answer goes in as it is, as before, with `arrange NOT kept`. Never `ItHandbackKeepOwn`, which would make this game publish |
-| the swap does not start, or an item will not leave | this copy stands, the box is asked again, and the line is `arrange swap STOOD` |
-| the swap mismatches | asked once more, as for a plain swap |
+| **decisive**: the writer never got the arrangement | fixed: the batch above |
+| MAJOR 1: the `-2` fallback counted `plain` and `asIs` both | fixed: `else if` |
+| MAJOR 2: a merge equal to the live box still tore the box down | fixed: before the swap, the merge is tested against the live box with the same test as `answer already here` (`shopwin::AnswerAlreadyHere` on the merge's digest and count). Equal: not swapped, counted `asIs` and `same`, line `arrange kept … NOT swapped` |
+| MAJOR 3: a one-tick move was journalled before its HOLD / LAND was answered, so a refusal was overridden | fixed: every in-box LAND is linked to its record. A refusal, a landing elsewhere or a give-up drops the record from the journal. The one-tick site now also checks `s_box == kBoxHeld` and the same box key; `HdOneTickOk` (`HdEligible`) already admits only `kBoxHeld`, so `ItArrangeNote` is reached only for a box another game writes (stated in its comment) |
+| MAJOR 4: a single change inside a pack was an error line | fixed: the bulk line is an error only when the batch did not fit, a move of it was not sent, or the journal passed its cap |
+| MINOR 5: `arrange kept` was said, and counted, before the swap was known to have matched | fixed: said after `swapped != 0`; a mismatch is the existing `swap MISMATCH` line |
+| MINOR 6: a pure stack merge was reported `unnamed` and "not a pure rearrangement"; a count rise was named from a cell that may hold another item by then | fixed: the gone stack takes the record of the rise it fed (and its units when it was drained to 0), and a rise is named at the stack's last cell. "Not a pure rearrangement" counts only this drain's moves (NIT 13) |
+| MINOR 7: the 256-change cap: `lastAt` moved on a dead journal; contradictory text; a silent end at the answer | fixed: `lastAt` is not moved past the cap; the line says "not kept on this copy"; the answer says `arrange NOT kept … passed the cap`. A journal now ends when its LANDs are answered, so repeated Arrange clicks no longer pile up |
+| MINOR 8: `op4` missing from the breakdown | fixed |
+| MINOR 9: the expiry line ran before `ArrangeApplies`; an eviction of an ended journal was called "ENDED early" | fixed: another road's answer (hand-back, record apply, pull, rows owed) is decided first and leaves the journal untouched; an ended journal is evicted quietly |
+| MINOR 10: test gaps | fixed: the holder has more units; a record over several local stacks trimmed; the split's `ArrangeUnitsOff`; mixed valid / uncountable `ArrangeUnitsOff`; a refused record not kept. **Not done:** test 3 still does not run `HandbackLayout` end to end (the layout's own tests in `t_inv046_handback_merge` cover it) |
+| NIT 11: `ItArrangeBulk` value-init | fixed: explicit constructor |
+| NIT 12: signed tick compare in the eviction | fixed: unsigned age from `now` |
+| NIT 14: `arrange merge LOST` unthrottled | fixed: its own gate `s_rlArrangeLostLines`, still an error line |
+| NIT 15: hint asymmetry at the one-tick site | fixed: both halves get the ADD's record (else the REMOVE's) |
 
-### The bulk line (`ItArrangeBulkFlush`, at the end of `ItemsTickDrain`)
+## Lines that prove it on the next in-game test (`shared_wastelands_log.txt`, the host)
 
-One line per box whose changes in this drain were two or more, or had one not journalled. It gives the key, the op counts, the
-road counts, the tick and the drain number, how many were JOURNALLED and DROPPED and why, and the records that are not a pure
-rearrangement. It is an error line when any change was dropped.
+Press Arrange in slot 1's chest as the host, with slot 1's game present, then close and reopen the chest.
 
-### Rate limits
-
-Three new gates, `s_rlArrangeLines`, `s_rlArrangeApplyLines` and `s_rlArrangeJrnLines`, each per box key through
-`QuietLogDecide` / `RateLogOut` / `RateLogErr`: five full lines a minute per key, then the held count. `arrange merge LOST` is an
-`ErrorLog`, as `handback merge LOST` is.
-
-## The lines that prove it (`shared_wastelands_log.txt`, the host)
-
-Press Arrange in slot 1's chest as the host, with slot 1's game present.
-
-1. Right after the `P105 hold … sent` lines:
-
-   ```
-   [ITEMS] arrange box '<key>': N change(s) by this game in one drain (tick T, drain D) on a box another game writes
-       [op0=… op1=… op2=… op3=…; holdLand=… ownerLone=… areaLone=…] - N JOURNALLED (an answer within 30 s keeps this game's
-       cells, the holder's counts), 0 DROPPED; journal moves=N
-   ```
-
-   `0 DROPPED` is what we want. If `op0 + op1 + op2 + op3` is far below the number of items that moved, Arrange has a path the
-   hooks do not see (see "What the engine does").
-2. When the answer comes (where 0.4.6 snapped back):
+1. **Right after the drain**, the requests, all HOLDs before any LAND (`[ITEMS] hd line` gate):
 
    ```
-   [ITEMS] arrange kept key=<key> - the writer's answer merged over this game's in-box changes: R row(s) of this game's at
-       their own cells, H of the holder's; every count is the writer's, nothing is sent
+   [ITEMS] P105 hold <h1> sent: box '<key>' <sec> x,y '<sid>' xN (on this player's cursor; the writer lifts it)
+   [ITEMS] P105 hold <h2> sent: …
+   …
+   [ITEMS] P105 land <l1> (hold <h1>) sent: -> <sec> x,y how=placed xN
+   …
+   [ITEMS] P105 land <lk> (hold <hk>) sent: -> <sec> x,y how=merged xN      (stack merges, last)
    ```
 
-   The layout must stay. A later `answer already here` for the same key is fine.
-3. Failure lines, any of which means the layout went back or stood for a stated reason: `arrange NOT kept key=… - <why>`,
-   `arrange merge WAITS`, `arrange swap STOOD`, `arrange merge LOST` (an error: an item is gone from this copy).
-4. More than 30 s later, at the next answer (for example, reopening the chest):
-   `[ITEMS] arrange journal key=<key> ended - …; this answer is the writer's box as it is`. From then on the chest shows the
-   writer's layout (see the risks below).
-5. In the REPORT line:
-   `itemArrange[noted,unnamed,inPack,over,evicted,expired,merged,asIs,plain,stood,lost,bulk,lines,boxes]`.
-   - `merged` should rise once per racing answer.
-   - `plain`, `stood` and `lost` should stay 0.
-   - `asIs` counts answers where the writer already had this game's cells.
+   followed by the bulk line:
+
+   ```
+   [ITEMS] arrange box '<key>': C change(s) by this game in one drain (tick T, drain D) on a box another game writes
+       [op0=… op1=… op2=… op3=… op4=…; holdLand=… ownerLone=… areaLone=…] - S of S move(s) SENT to the writer as HOLD + LAND
+       (every HOLD first; the box keeps this layout once the writer answers them exact); 0 change(s) with no request …
+   ```
+
+   `S of S` and `0 change(s) with no request` are what we want. If `op0 + op1 + op2 + op3` is far below the number of items that
+   visibly moved, Arrange has a path the hooks do not see.
+2. **The writer's answers** (host log):
+
+   ```
+   [ITEMS] P105 hold <h> granted by the writer xN (its land is already sent)
+   [ITEMS] P105 land <l> (hold <h>) answered where=exact at x,y
+   ```
+
+   On slot 1's log, `[ITEMS] P105 land … -> <sec> x,y how=placed where=exact` once per move.
+3. **The journal ends** once the last LAND is answered:
+
+   ```
+   [ITEMS] arrange journal key=<key> ANSWERED - the writer answered every move sent (S exact, 0 refused or elsewhere); its box
+       carries this layout, the journal ends and its next answer goes in as it is
+   ```
+
+4. **On reopen**: `[PARITY] answer already here key=<key> …`, or a silent swap, and the layout is the arranged one.
+5. **REPORT**:
+   `itemArrange[noted,unnamed,inPack,over,evicted,expired,merged,asIs,plain,stood,lost,bulk,lines,boxes,sends,sent,notSent,exact,off,ended,same,unsent,drainFull,landFull]`.
+   We want `sends == sent == exact`, `ended` ≥ 1, and `notSent`, `off`, `plain`, `stood`, `lost`, `drainFull`, `landFull` all 0.
+
+Failure lines, each with its reason:
+
+- `BATCH NOT SENT` (more than 24 moves, or a busy table);
+- `arrange move key=… 'sid' (land L) REFUSED or given up` / `landed old, not where this game put it` (that record is the
+  writer's);
+- `arrange NOT kept`, `arrange merge WAITS`, `arrange swap STOOD`, `arrange merge LOST`.
 
 ## Risks, and what I could not verify without a compiler
 
 - **Nothing in the plugin was built.** There is no Windows toolchain here.
-  - `invnet.h` with the real `t_inv046_handback_merge` and `t_inv048_arrange` bodies, extracted from `suite_part3.cpp`, was
-    compiled and run with `g++ -std=c++98 -pedantic`: 0 failures.
-  - The new `items.cpp` journal block and `ItDrainSidHint` were compiled verbatim against small stand-ins for the engine types,
-    at both code commits, and exercised.
-  - `ItParityApply`, `ItHandbackMergeBuild` and the drain hooks were reviewed by reading only.
-  - Every string literal the suite's source-text checks look for is still present: 8095 literals, with the same set unmatched
-    before and after.
-- **Highest risk: this copy's cells now differ from the writer's** for up to 30 s, and until the next answer after that.
-  - The writer's own later publications address cells (op 1 / 2 by section and x,y). Arriving on a copy whose cells differ, they
-    can hit the wrong cell or an empty one.
-  - Whether the receiving apply checks the record at the cell before removing was not confirmed by reading.
-  - The next answer outside the journal re-bases the copy. The hand-back merge already accepts this kind of divergence: holder
-    rows moved to a free cell.
-- **The writer still does not get the arrangement.** The layout survives on the host's screen, but the owner's game keeps its own
-  layout, and the host sees it again once the journal ends. Making the writer arrange too needs the lone in-box changes sent as
-  requests. A lone REMOVE + ADD of the same record and count could be a HOLD + LAND, and a stack merge a HOLD + LAND `how=merged`.
-  That is a change in what the drain sends, deliberately not done here.
-- **The 30 s window is a judgement call.** It covers the drop re-ask (5 s apart), the LAND's off-cell re-ask and the window's own
-  ask. A longer window keeps a stale layout longer.
-- **The one-tick journal notes both halves before `HdOneTick` runs.** They are journalled even if its HOLD is not sent. The
-  answer then still has the writer's counts, so no unit can appear twice.
+  - `invnet.h` and `holdwire.h` with the real bodies of `t_inv046_handback_merge`, `t_inv047_host_edits`, `t_inv048_arrange`
+    and `t_inv048_arrange_send`, extracted from `suite_part3.cpp`, were compiled and run with `g++ -std=c++98 -pedantic`: 0
+    failures, no warnings. Two deliberate mutations of the new rules (the drained merge, the batch room) each made a test fail.
+  - The new `items.cpp` arrange block (journal, batch, LAND answers, bulk line, `ItArrangeFor`) was compiled verbatim with
+    `g++ -std=c++98` against stand-ins for the engine types and `HdSendHold` / `HdSendLand` / `HdOneTick`, and driven through
+    these cases:
+    - a swap plus a stack merge: 3 HOLDs, then 2 placed LANDs, then 1 merged LAND; the gone stack named; the journal kept while
+      LANDs are out, a record dropped when its LAND landed `old`, and the journal ended at the last answer;
+    - a 27-move batch: not sent, its 26 one-tick moves one by one, an error line;
+    - a lone pack change: not an error;
+    - a single drag: exactly `HdOneTick`'s HOLD + LAND, no bulk line;
+    - an unsent change: kept, then ended after 30 s.
+  - The drain sites, `HdNoteConfirm`, `HdAskTick` and `ItParityApply` were reviewed by reading only.
+  - Every string literal the suite's source-text checks look for is still in `items.cpp`.
+- **Highest risk: holding a box's one-tick moves back to the drain's end.** Every whole-item one-tick move inside a box another
+  game writes, a plain single drag included, now leaves at the end of the drain instead of at its ring turn. The requests are the
+  same (same HOLD, same LAND, same fields, same room check). What changed is the moment. A lone change of that box later in the
+  same drain still reads it as riding (`ItArrangeDeferredOn` in `LoneChangeRides`). A drop the engine split (the T-1417 clamp
+  record) and a one-tick split are not held back. If anything in the send loop relied on a same-box HOLD already being open, it
+  would show as `boxOwnerUnpaired` where `boxOwnerRides` was expected.
+- **The writer's copy must still be this game's pre-Arrange copy.** Each HOLD names the record at the old cell. If the writer's
+  player changed the box meanwhile, that HOLD is refused `gone` and the record is dropped from the journal (the writer's cell
+  stands). If an item the writer added sits on a target cell, that LAND lands `old` or `free`, and that record is the writer's.
+  Either way it is said, and only that record goes back.
+- **A pairing guess is checked by the writer.** A gone object with no record of its own is paired by count with a new object
+  (or by the record of the stack it merged into). A wrong pair names the wrong record at that cell. The writer refuses it
+  (`another record is there`), and the record falls back to the writer's cell. It is never doubled.
+- **More than 24 moves in one drain** (a very full chest): not sent, said `BATCH NOT SENT`, and the box keeps the first pass's
+  behaviour (local layout for 30 s, then the writer's). Sending in several batches needs an order that frees each batch's target
+  cells, which is not done here.
+- **Not verified**: whether Kenshi's Arrange ever re-adds a *different* object for an item that only moved (handled as a re-add
+  above), or ever moves an item without ringing any hook.
