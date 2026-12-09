@@ -858,6 +858,7 @@ void t_inv2b_direct_writes();
 void t_inv2a_net_diff();
 void t_inv046_handback_merge();
 void t_inv047_host_edits();
+void t_inv048_arrange();
 void t_inv4_owner_writer();
 void t_inv4_one_writer_property();
 void t_loot2c_route_decisions();

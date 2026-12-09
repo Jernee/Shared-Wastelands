@@ -2372,6 +2372,139 @@ void t_inv047_host_edits()
         if (LoneChangeRides(1, -1) != 0) Fail("lone change: no owner slot known - dropped and re-asked (boxOwnerUnpaired)");
     }
 }
+/* inventory-048 (Arrange in another player's box snaps back): an in-box rearrangement by this game, on a box another game writes, is
+   journalled as held moves (no cursor item, no P105 row of its own), and an ordinary answer is merged over it - this game's cells for the
+   records it touched, the holder's counts for every record, never a second copy of a record that only changed cell */
+void t_inv048_arrange()
+{
+    std::vector<coopinv::Slot> h, n;
+    std::vector<coopinv::HeldMove> mv;
+    std::vector<coopinv::MergeRow> out;
+    long long u = 0;
+    int touched = -1;
+    {   /* 1. an in-box move (no cursor item) against a holder answer with the old cell: the local cell stands */
+        h.clear(); n.clear(); mv.clear();
+        h.push_back(InvSlot("main", 0, 0, "Dried Meat", 5, 1.0f));
+        n.push_back(InvSlot("main", 1, 0, "Dried Meat", 5, 1.0f));
+        mv.push_back(InvHeld(coopinv::kOpRemove, "main", 0, 0, "Dried Meat", 5, 0));
+        mv.push_back(InvHeld(coopinv::kOpAdd, "main", 1, 0, "Dried Meat", 5, 0));
+        if (coopinv::ArrangeMerge(h, n, mv, &out, &touched) != 1 || out.size() != 1 || out[0].from != 1 || n[out[0].index].x != 1 || out[0].qty != 5)
+            Fail("arrange: an in-box move must keep this game's cell over the holder's old one");
+        if (touched != 1) Fail("arrange: one record touched");
+        /* 2. the same move never duplicates the record that only changed cell */
+        if (InvMergeRowsOf(out, h, n, "Dried Meat", &u) != 1 || u != 5) Fail("arrange: a record that only changed cell must be one row of 5, not ours and the holder's");
+        /* without the journal (the 0.4.6 road for an ordinary answer): the holder's rows as they are - the snap back */
+        mv.clear();
+        if (coopinv::ArrangeMerge(h, n, mv, &out, &touched) != 0 || out.size() != 1 || out[0].from != 0 || h[out[0].index].x != 0 || touched != 0)
+            Fail("arrange: no journalled move - the holder's rows as they are");
+    }
+    {   /* 3. Kenshi's Arrange over a whole box: two records moved, a third the holder added while we arranged */
+        h.clear(); n.clear(); mv.clear();
+        h.push_back(InvSlot("main", 3, 0, "Dried Meat", 5, 1.0f));
+        h.push_back(InvSlot("main", 2, 0, "Steel Bar", 4, 1.0f));
+        h.push_back(InvSlot("main", 0, 0, "First Aid Kit", 1, 40.0f));   /* the holder's new kit, at a cell our Arrange took */
+        n.push_back(InvSlot("main", 0, 0, "Dried Meat", 5, 1.0f));
+        n.push_back(InvSlot("main", 1, 0, "Steel Bar", 4, 1.0f));
+        mv.push_back(InvHeld(coopinv::kOpRemove, "main", 3, 0, "Dried Meat", 5, 0));
+        mv.push_back(InvHeld(coopinv::kOpAdd, "main", 0, 0, "Dried Meat", 5, 0));
+        mv.push_back(InvHeld(coopinv::kOpRemove, "main", 2, 0, "Steel Bar", 4, 0));
+        mv.push_back(InvHeld(coopinv::kOpAdd, "main", 1, 0, "Steel Bar", 4, 0));
+        if (coopinv::ArrangeMerge(h, n, mv, &out, &touched) != 1 || out.size() != 3 || touched != 2)
+            Fail("arrange (whole box): our two rows and the holder's kit");
+        if (InvMergeRowsOf(out, h, n, "Dried Meat", &u) != 1 || u != 5 || InvMergeRowsOf(out, h, n, "Steel Bar", &u) != 1 || u != 4
+            || InvMergeRowsOf(out, h, n, "First Aid Kit", &u) != 1 || u != 1)
+            Fail("arrange (whole box): one row per record, the holder's counts");
+        if (out[0].from != 1 || n[out[0].index].x != 0 || out[1].from != 1 || n[out[1].index].x != 1 || out[2].from != 0 || h[out[2].index].sid != "First Aid Kit")
+            Fail("arrange (whole box): our rows at our cells first, then the holder's kit (the layout moves it off our cell)");
+        if (coopinv::ArrangeUnitsOff(mv) != 0) Fail("arrange (whole box): a pure rearrangement has no units off");
+    }
+    {   /* 4. a stack merge inside the box: remove one stack, the other's count up - one row of the sum */
+        h.clear(); n.clear(); mv.clear();
+        h.push_back(InvSlot("main", 0, 0, "Dried Meat", 3, 1.0f));
+        h.push_back(InvSlot("main", 1, 0, "Dried Meat", 2, 1.0f));
+        n.push_back(InvSlot("main", 0, 0, "Dried Meat", 5, 1.0f));
+        mv.push_back(InvHeld(coopinv::kOpRemove, "main", 1, 0, "Dried Meat", 2, 0));
+        mv.push_back(InvHeld(coopinv::kOpQty, "main", 0, 0, "Dried Meat", 5, 3));
+        if (coopinv::ArrangeMerge(h, n, mv, &out) != 1 || InvMergeRowsOf(out, h, n, "Dried Meat", &u) != 1 || u != 5 || out[0].from != 1)
+            Fail("arrange (stack merge): one row of 5 at this game's cell, not this game's 5 and the holder's 2");
+        if (coopinv::ArrangeUnitsOff(mv) != 0) Fail("arrange (stack merge): -2 and +2 sum to zero");
+    }
+    {   /* 5. a split inside the box: both of this game's stacks stand, the total is the holder's */
+        h.clear(); n.clear(); mv.clear();
+        h.push_back(InvSlot("main", 0, 0, "Dried Meat", 5, 1.0f));
+        n.push_back(InvSlot("main", 0, 0, "Dried Meat", 3, 1.0f));
+        n.push_back(InvSlot("main", 2, 0, "Dried Meat", 2, 1.0f));
+        mv.push_back(InvHeld(coopinv::kOpSplit, "main", 0, 0, "Dried Meat", 2, 0));
+        mv.push_back(InvHeld(coopinv::kOpAdd, "main", 2, 0, "Dried Meat", 2, 0));
+        if (coopinv::ArrangeMerge(h, n, mv, &out) != 1 || InvMergeRowsOf(out, h, n, "Dried Meat", &u) != 2 || u != 5)
+            Fail("arrange (split): this game's two stacks, 5 in all");
+    }
+    {   /* 6. the holder took 2 while we arranged: our cell, the holder's count */
+        h.clear(); n.clear(); mv.clear();
+        h.push_back(InvSlot("main", 0, 0, "Dried Meat", 3, 1.0f));
+        n.push_back(InvSlot("main", 1, 0, "Dried Meat", 5, 1.0f));
+        mv.push_back(InvHeld(coopinv::kOpRemove, "main", 0, 0, "Dried Meat", 5, 0));
+        mv.push_back(InvHeld(coopinv::kOpAdd, "main", 1, 0, "Dried Meat", 5, 0));
+        if (coopinv::ArrangeMerge(h, n, mv, &out) != 1 || out.size() != 1 || out[0].from != 1 || n[out[0].index].x != 1 || out[0].qty != 3)
+            Fail("arrange (holder took 2): one row of 3 at this game's cell - never more than the writer has");
+        /* the holder took it all: nothing of it here (no ghost of a record the writer no longer has) */
+        h.clear(); h.push_back(InvSlot("main", 4, 0, "Rice", 1, 1.0f));
+        if (coopinv::ArrangeMerge(h, n, mv, &out) != 0 || InvMergeRowsOf(out, h, n, "Dried Meat", &u) != 0 || InvMergeRowsOf(out, h, n, "Rice", &u) != 1)
+            Fail("arrange (holder took all): no meat row - the holder's rows as they are (its rice)");
+    }
+    {   /* 7. an untouched record: the holder's rows, even where this game's stale copy has it elsewhere */
+        h.clear(); n.clear(); mv.clear();
+        h.push_back(InvSlot("main", 0, 0, "Dried Meat", 5, 1.0f));
+        h.push_back(InvSlot("main", 2, 0, "First Aid Kit", 1, 40.0f));
+        n.push_back(InvSlot("main", 1, 0, "Dried Meat", 5, 1.0f));
+        n.push_back(InvSlot("main", 3, 0, "First Aid Kit", 1, 40.0f));
+        mv.push_back(InvHeld(coopinv::kOpRemove, "main", 0, 0, "Dried Meat", 5, 0));
+        mv.push_back(InvHeld(coopinv::kOpAdd, "main", 1, 0, "Dried Meat", 5, 0));
+        if (coopinv::ArrangeMerge(h, n, mv, &out) != 1 || out.size() != 2 || out[0].from != 1 || n[out[0].index].sid != "Dried Meat"
+            || out[1].from != 0 || h[out[1].index].sid != "First Aid Kit" || h[out[1].index].x != 2)
+            Fail("arrange (untouched record): the kit is the holder's row at the holder's cell");
+        /* a move whose record could not be named touches nothing */
+        mv.clear();
+        mv.push_back(InvHeld(coopinv::kOpRemove, "main", 0, 0, "", 5, 0));
+        if (coopinv::ArrangeMerge(h, n, mv, &out, &touched) != 0 || touched != 0) Fail("arrange (unnamed move): touches no record - the holder's rows");
+        /* a charges change names a record but moves nothing */
+        mv.clear();
+        mv.push_back(InvHeld(coopinv::kOpCharges, "main", 3, 0, "First Aid Kit", 0, 0));
+        if (coopinv::ArrangeMerge(h, n, mv, &out, &touched) != 0 || touched != 0) Fail("arrange (charges): not a rearrangement");
+    }
+    {   /* 8. the holder already has this game's cells: its rows as they are (a plain swap, nothing merged) */
+        h.clear(); n.clear(); mv.clear();
+        h.push_back(InvSlot("main", 1, 0, "Dried Meat", 5, 1.0f));
+        n = h;
+        mv.push_back(InvHeld(coopinv::kOpRemove, "main", 0, 0, "Dried Meat", 5, 0));
+        mv.push_back(InvHeld(coopinv::kOpAdd, "main", 1, 0, "Dried Meat", 5, 0));
+        if (coopinv::ArrangeMerge(h, n, mv, &out) != 0 || out.size() != 1 || out[0].from != 0) Fail("arrange: the writer landed it exact - its rows as they are");
+    }
+    {   /* 9. not a pure rearrangement: a Shift+Right-Click put bars in (a lone add the writer never had) - named, the holder's count stands */
+        h.clear(); n.clear(); mv.clear();
+        h.push_back(InvSlot("main", 0, 0, "Dried Meat", 5, 1.0f));
+        n = h; n.push_back(InvSlot("main", 1, 0, "Steel Bar", 5, 1.0f));
+        mv.push_back(InvHeld(coopinv::kOpAdd, "main", 1, 0, "Steel Bar", 5, 0));
+        if (coopinv::ArrangeUnitsOff(mv) != 1) Fail("arrange (lone add): one record whose units do not sum to zero");
+        if (coopinv::ArrangeMerge(h, n, mv, &out) != 0 || InvMergeRowsOf(out, h, n, "Steel Bar", &u) != 0)
+            Fail("arrange (lone add): the writer has no bars - none are made here (only the writer writes the box)");
+        mv.clear(); mv.push_back(InvHeld(coopinv::kOpQty, "main", 0, 0, "Dried Meat", 7, 0));
+        if (coopinv::ArrangeUnitsOff(mv) != 1) Fail("arrange: a count change with no count before cannot be counted - named");
+    }
+    {   /* the journal's life and the answer's road */
+        if (coopinv::ArrangeLive(0, 0, 100, 200, 30000) != 0) Fail("live: no moves - no journal");
+        if (coopinv::ArrangeLive(3, 1, 100, 200, 30000) != 0) Fail("live: over its cap - not merged");
+        if (coopinv::ArrangeLive(3, 0, 100, 200, 30000) != 1) Fail("live: a fresh journal");
+        if (coopinv::ArrangeLive(3, 0, 100, 30100, 30000) != 0) Fail("live: at the keep time it has ended");
+        if (coopinv::ArrangeLive(3, 0, 0xFFFFFF00u, 0x100u, 30000) != 1) Fail("live: wrap-safe ticks");
+        if (coopinv::ArrangeApplies(0, 0, 0, 0, 1) != 1) Fail("applies: an ordinary answer over a live journal is merged");
+        if (coopinv::ArrangeApplies(0, 0, 0, 0, 0) != 0) Fail("applies: no live journal - the answer as before");
+        if (coopinv::ArrangeApplies(1, 0, 0, 0, 1) != 0) Fail("applies: a hand-back's answer keeps the hand-back's merge");
+        if (coopinv::ArrangeApplies(0, 1, 0, 0, 1) != 0) Fail("applies: the stored record's apply keeps its own merge");
+        if (coopinv::ArrangeApplies(0, 0, 1, 0, 1) != 0) Fail("applies: a pull is this game becoming the writer - not a mirror's merge");
+        if (coopinv::ArrangeApplies(0, 0, 0, 1, 1) != 0) Fail("applies: rows owed to the safety net keep their road");
+    }
+}
 void t_inv2a_net_diff()
 {
     std::vector<coopinv::Slot> base, cur;

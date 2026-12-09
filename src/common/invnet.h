@@ -542,6 +542,67 @@ inline int HandbackLayout(const std::vector<LaySec>& secs, const std::vector<Lay
     return 1;
 }
 
+/* inventory-048 (Arrange in another player's box snaps back): AN IN-BOX REARRANGEMENT BY A GAME THAT DOES NOT WRITE THE BOX. Kenshi's
+   Arrange, a stack merge or split inside the box, a one-tick drag from cell to cell: removes, adds and count changes inside one box,
+   none of them through the cursor. Only part of it reaches the writer (a HOLD + LAND per one-tick move; a lone change has no request
+   form), so the writer's answer has the old cells, and an ordinary answer went in as a plain swap: the layout came back. These moves
+   are journalled per box (HeldMove: section, cell, record, units) and the answer is merged over them:
+   - a record one of the moves touched keeps this game's rows at this game's cells;
+   - every count is the HOLDER's (a rearrangement changes no count, and this game does not write the box): this game's rows of a
+     touched record are trimmed or grown to the holder's units (HandbackRows), never a second copy of a record that only changed cell;
+   - a record no move touched is the holder's rows, as a plain swap lays them (the layout moves one only off a cell this game holds);
+   - a move whose record could not be named touches nothing (that record is the holder's).
+   1 = the merged box differs from the holder's rows; 0 = it is the holder's rows as they are (nothing touched, or the holder already
+   has this game's cells). out as HandbackRows (from 1 = index into now, from 0 = index into holder). */
+inline int ArrangeMerge(const std::vector<Slot>& holder, const std::vector<Slot>& now, const std::vector<HeldMove>& moves,
+                        std::vector<MergeRow>* out, int* touchedRecords = 0)
+{
+    std::map<std::string, int> touched;
+    for (size_t k = 0; k < moves.size(); ++k)
+        if (!moves[k].sid.empty() && moves[k].op != kOpCharges) touched[moves[k].sid] = 1;
+    if (touchedRecords != 0) *touchedRecords = (int)touched.size();
+    std::map<std::string, long long> target;   /* the holder's count of every record */
+    for (size_t i = 0; i < holder.size(); ++i) target[holder[i].sid] += holder[i].qty;
+    std::vector<Slot> ours(now);   /* same rows, same indexes: an untouched record's rows count 0, so HandbackRows lays the holder's */
+    for (size_t j = 0; j < ours.size(); ++j)
+        if (touched.find(ours[j].sid) == touched.end()) ours[j].qty = 0;
+    return HandbackRows(holder, ours, target, out);
+}
+/* the records whose journalled units do not sum to zero (or cannot be counted): not a pure rearrangement - units put in from or taken
+   to a character (a Shift+Right-Click). They are named in the log; ArrangeMerge still lays the holder's count of them. */
+inline int ArrangeUnitsOff(const std::vector<HeldMove>& moves)
+{
+    std::map<std::string, long long> net;
+    std::map<std::string, int> bad;
+    for (size_t k = 0; k < moves.size(); ++k)
+    {
+        if (moves[k].sid.empty() || moves[k].op == kOpCharges) continue;
+        long long u = 0;
+        if (HeldUnits(moves[k], &u) == 0) bad[moves[k].sid] = 1; else net[moves[k].sid] += u;
+    }
+    int off = 0;
+    for (std::map<std::string, long long>::const_iterator n = net.begin(); n != net.end(); ++n)
+        if (n->second != 0 || bad.find(n->first) != bad.end()) ++off;
+    for (std::map<std::string, int>::const_iterator b = bad.begin(); b != bad.end(); ++b)
+        if (net.find(b->first) == net.end()) ++off;
+    return off;
+}
+/* the journal of a box stands for an answer while it has moves, is not over its cap, and its last move is younger than keepMs (wrap-safe
+   ticks): the answers that race the change (the re-ask the drop queues, a LAND answered off its cell, the window's own ask) all come
+   inside it; an answer after it is the writer's box as it is (the writer never had the cells this game laid). */
+inline int ArrangeLive(int moves, int over, unsigned int lastAt, unsigned int now, unsigned int keepMs)
+{
+    if (moves <= 0 || over != 0) return 0;
+    return ((unsigned int)(now - lastAt) < keepMs) ? 1 : 0;
+}
+/* an ordinary answer (not a hand-back's, not the stored record's own apply, not a pull, no rows owed to the safety net - each has its
+   own merge or bookkeeping) is merged over the box's live journal. 1 = merge; 0 = the answer's road as before. */
+inline int ArrangeApplies(int handbackWaiting, int boxApplyMerge, int pullLive, int netOwed, int journalLive)
+{
+    if (handbackWaiting != 0 || boxApplyMerge != 0 || pullLive != 0 || netOwed != 0) return 0;
+    return (journalLive != 0) ? 1 : 0;
+}
+
 }   /* namespace coopinv */
 
 #endif
