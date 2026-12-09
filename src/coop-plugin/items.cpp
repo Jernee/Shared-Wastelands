@@ -228,6 +228,8 @@ static swlogbudget::Gate s_rlHandbackEndLines;   /* [BOXOWN] ownerArrive ENDED k
 static swlogbudget::Gate s_rlHandbackKeptLines;   /* [BOXOWN] handback KEPT OWN */
 static swlogbudget::Gate s_rlHandbackLines;   /* [BOXOWN] handback key */
 static swlogbudget::Gate s_rlHandbackMergeLines;   /* [BOXOWN] handback merge WAITS */
+static swlogbudget::Gate s_rlArrangeApplyLines;   /* [ITEMS] arrange kept / NOT kept / swap STOOD / merge WAITS (inventory-048) */
+static swlogbudget::Gate s_rlArrangeJrnLines;   /* [ITEMS] arrange journal (inventory-048: a journal ended or evicted) */
 static swlogbudget::Gate s_rlHandbackNetOwedFull;   /* [BOXOWN] handback rows owed */
 static swlogbudget::Gate s_rlHandbackOwedLines;   /* [BOXOWN] handback rows owed */
 static swlogbudget::Gate s_rlHdLines;   /* [ITEMS] hd line */
@@ -316,6 +318,7 @@ void InvNetHoldBase(void* b, const std::string& boxKey);
 void InvNetHoldEnd(const std::string& boxKey);
 int InvNetHoldMove(const std::string& key, long seq, const ItemMoveMsg& m, int qtyBefore, const std::string& sidHint);
 std::string InvNetHoldSay(int hm);
+std::string ItArrangeReportTok();   /* inventory-048: defined beside ItHandbackMergeBuild (the REPORT line reads it first) */
 void InvNetHoldFollow(const ItemMoveMsg& m, int ok);
 /* 1 = the box's stored record is not decided yet at this load, so its moves wait (defined beside the box records below) */
 int BoxApplyHolds(const char* key);
@@ -31592,6 +31595,22 @@ BoxJrnHeldPick g_bjHeldPick[2];
 void BoxJrnLedNote(const std::string& key, unsigned int uid, const char* section, const ItEntry& bx, int units, int op, const char* sid,
                    const BoxJrnHeldPick* pick = 0);   /* below */
 void BoxJrnLedPick(const ItEntry& re, int slot);   /* below */
+/* inventory-048: this game's own in-box changes on a box another game writes, journalled for the answer they race (defined beside
+   ItHandbackMergeBuild) - road: kArrRoadOneTick a HOLD + LAND inside the box, kArrRoadOwner / kArrRoadArea a lone change */
+const int kArrRoadOneTick = 0, kArrRoadOwner = 1, kArrRoadArea = 2;
+void ItArrangeNote(const ItEntry& e, const std::string& sidHint, int road);
+/* MAIN THREAD (the drain): a remove or a count change reads no fields - its record is named from this drain's ADD of the same object
+   (an Arrange's re-add, a take's ADD), as the held arm below names it; pointer compares only, "" when nothing names it */
+std::string ItDrainSidHint(const ItEntry& cur, const int* idx, int n, int k)
+{
+    if (cur.fields != 0) return std::string(cur.baseSid, strnlen(cur.baseSid, kSidCap));
+    for (int a = 0; cur.item != 0 && a < n; ++a)
+    {
+        const ItEntry& ae = g_ring[idx[a]];
+        if (a != k && ae.op == 0 && ae.item == cur.item && ae.fields != 0) return std::string(ae.baseSid, strnlen(ae.baseSid, kSidCap));
+    }
+    return std::string();
+}
 int g_bjRefuseLeft = 0;            /* T-1346 TEST-ONLY `itemtest bjrefuse <n>`: journal asks this game, the holder, still refuses */
 long long g_bjRefuseFired = 0;
 unsigned int g_bjDrain = 0;        /* T-1346 fold 1: the drain's number - a box's reading in this drain is the one its moves' rows are matched at */
@@ -32232,6 +32251,14 @@ void ItemsTickDrain()
         if (s_consumed[k] != 0) continue;     // the ADD half of a cross-ownership pair - handled at its REMOVE
         if (s_cov[k] != 0) { ++g_bagOp0Covered; continue; }   /* bag23 fold (review R3) drop: this pass's op-0 add of the pack carries it */
         if (cur.item != 0 && ItLootLeakGuard(cur.item, cur.op) != 0) continue;
+        if (s_hd[k] >= 0 && cur.kind == kKindBox && g_ring[idx[s_hd[k]]].kind == kKindBox && g_ring[idx[s_hd[k]]].box == cur.box)
+        {   /* inventory-048: a HOLD + LAND inside one box (an Arrange's cell-to-cell move) is this game's in-box change too - the writer may
+               land it off this cell, and the answer that follows must not lay the old cell back */
+            const ItEntry& hdAdd = g_ring[idx[s_hd[k]]];
+            ItArrangeNote(cur, (cur.fields != 0) ? std::string(cur.baseSid, strnlen(cur.baseSid, kSidCap))
+                                                 : (hdAdd.fields != 0 ? std::string(hdAdd.baseSid, strnlen(hdAdd.baseSid, kSidCap)) : std::string()), kArrRoadOneTick);
+            ItArrangeNote(hdAdd, std::string(), kArrRoadOneTick);
+        }
         if (s_hd[k] >= 0) { HdOneTick(cur, g_ring[idx[s_hd[k]]], s_uid[k]); continue; }   /* P105 build 2: HOLD + LAND (the ADD's slot is freed at its own turn) */   /* loot2c: a registered research copy never reaches the wire (lootInjectLeak) */
         /* units lifted off our own stack and dropped into a container another game writes: the give road (ownpick::SplitDropRoad);
            dropped into our own, the ADD goes on down the ordinary road below */
@@ -32564,9 +32591,14 @@ void ItemsTickDrain()
                 }
                 ItBoxTraceDrop(cur, rides != 0 ? "a change to another player's box riding an open P105 request to its writer (boxOwnerRides)"
                                                : "a lone change to another player's box, whose game is here and writes it (boxOwnerUnpaired)");
+                ItArrangeNote(cur, ItDrainSidHint(cur, idx, n, k), kArrRoadOwner);   /* inventory-048: the change stands here; the answer is merged over it */
                 ItDropReask(cur.boxKey, kDropReaskOwnerLone);   /* T-608 / T-534: our copy is apart now - its writer is asked (after any open request) */
             }
-            else if (v == kBoxHeld) { ++g_boxUnpaired; /* PROBE P145 BEGIN */ ItP145BoxDropSay(cur); /* PROBE P145 END */ ItDropReask(cur.boxKey, kDropReaskLone); ItBoxTraceDrop(cur, "a lone change to a box another game writes (boxUnpaired)"); }
+            else if (v == kBoxHeld)
+            {
+                ++g_boxUnpaired; /* PROBE P145 BEGIN */ ItP145BoxDropSay(cur); /* PROBE P145 END */ ItDropReask(cur.boxKey, kDropReaskLone); ItBoxTraceDrop(cur, "a lone change to a box another game writes (boxUnpaired)");
+                ItArrangeNote(cur, ItDrainSidHint(cur, idx, n, k), kArrRoadArea);   /* inventory-048: as the owner arm above */
+            }
             else if (v == kBoxNoNotebook)
             {
                 /* B9-b (review-b9 M-4) */
@@ -42234,6 +42266,7 @@ std::string ItemsDetail()
          + N(g_ownLegacyPeer) + "," + N(g_boxOwnerUnpaired) + "," + N(g_ownOpenLocal) + "," + N(g_liftPlayerBox) + ","
          + N(g_ownViaHost) + "," + N(g_ownShared) + "," + N(g_ownNone) + "," + N((long long)g_ownOffMain) + ","
          + N(g_ownLootShowSkipped) + "," + N(g_ownLines) + "," + N(g_boxOwnerRides)
+         + ItArrangeReportTok()   /* inventory-048 */
          + " itemRcGive[rows,give,take,pieces,back,backFailed,refusedFull,none,notMoved,fellBack,ground,refusedOffMain,flushed,unitsLeft]="
          + N(g_rcGiveN[kRcRows]) + "," + N(g_rcGiveN[kRcGive]) + "," + N(g_rcGiveN[kRcTake]) + "," + N(g_rcGiveN[kRcPiece])
          + "," + N(g_rcGiveN[kRcBack]) + "," + N(g_rcGiveN[kRcBackFailed]) + "," + N(g_rcGiveN[kRcRefusedFull]) + "," + N(g_rcGiveN[kRcNone])
@@ -46029,6 +46062,142 @@ int ItHandbackDimsOf(const cooppar::ParityItem& p, int* w, int* h)
     *w = iw; *h = ih;
     return 1;
 }
+/* inventory-048 (Arrange in another player's box snaps back): THIS GAME'S OWN IN-BOX CHANGES ON A BOX ANOTHER GAME WRITES. Kenshi's
+   Arrange reaches the drain through the hooked section add / remove / addQuantity like any other change (the 714.402 drain: HOLD + LAND
+   per one-tick move, the rest lone op 0 / 1 / 2 riding the open request), but none of it is a cursor hold, so no hand-back journal
+   saw it, and the answer the drop's re-ask brings back (the writer never had the lone changes) went in as a plain swap: the layout came
+   back with the window open. Each such change is journalled here per box, as the hand-back holds its moves (coopinv::HeldMove), and an
+   ordinary answer is merged over the journal while it lives (coopinv::ArrangeMerge: this game's cells for the records it touched, the
+   holder's counts for every record). This game still publishes nothing about the box: only the writer writes its record. A journal
+   lives kItArrangeKeepMs after its last change, so every answer that races the change (the re-ask, a LAND answered off its cell, the
+   window's own ask) is merged; an answer after that is the writer's box as it is. MAIN THREAD (the drain, ItParityApply). */
+struct ItArrangeJrn
+{
+    std::vector<coopinv::HeldMove> moves;
+    unsigned int lastAt;
+    int over;   /* 1 = past kItArrangeMovesCap: no answer is merged over it (counted arrangeOver) */
+    ItArrangeJrn() : lastAt(0), over(0) {}
+};
+std::map<std::string, ItArrangeJrn> g_itArrange;
+const size_t kItArrangeBoxCap = 32, kItArrangeMovesCap = 256;
+const unsigned int kItArrangeKeepMs = 30000;
+long long g_arrNoted = 0, g_arrUnnamed = 0, g_arrInPack = 0, g_arrOver = 0, g_arrEvicted = 0, g_arrExpired = 0, g_arrMerged = 0,
+          g_arrAsIs = 0, g_arrPlain = 0, g_arrStood = 0, g_arrLost = 0, g_arrLines = 0;
+std::string ItArrangeReportTok()
+{
+    return " itemArrange[noted,unnamed,inPack,over,evicted,expired,merged,asIs,plain,stood,lost,lines,boxes]=" + N(g_arrNoted) + "," + N(g_arrUnnamed)
+           + "," + N(g_arrInPack) + "," + N(g_arrOver) + "," + N(g_arrEvicted) + "," + N(g_arrExpired) + "," + N(g_arrMerged) + "," + N(g_arrAsIs)
+           + "," + N(g_arrPlain) + "," + N(g_arrStood) + "," + N(g_arrLost) + "," + N(g_arrLines) + "," + N((long long)g_itArrange.size());
+}
+/* the drain: one change (a ring entry on a box another game writes) of this game's - journalled, or counted as not */
+void ItArrangeNote(const ItEntry& e, const std::string& sidHint, int road)
+{
+    if (e.kind != kKindBox || e.boxKey[0] == 0) return;
+    const std::string key(e.boxKey, strnlen(e.boxKey, kBoxKeyCap));
+    (void)road;
+    if (e.bagPath.has != 0) { ++g_arrInPack; return; }   /* the box's rows do not list a pack's contents: the answer lays the pack as the writer has it */
+    const unsigned int now = ::GetTickCount();
+    std::map<std::string, ItArrangeJrn>::iterator j = g_itArrange.find(key);
+    if (j == g_itArrange.end())
+    {
+        if (g_itArrange.size() >= kItArrangeBoxCap)
+        {   /* the oldest journal goes (its answers came long ago, or the box is far away): counted, its box's next answer goes in as it is */
+            std::map<std::string, ItArrangeJrn>::iterator old = g_itArrange.begin();
+            for (std::map<std::string, ItArrangeJrn>::iterator o = g_itArrange.begin(); o != g_itArrange.end(); ++o)
+                if ((int)(o->second.lastAt - old->second.lastAt) < 0) old = o;
+            ++g_arrEvicted;
+            if (const int sw_qd = QuietLogDecide(&s_rlArrangeJrnLines, "[ITEMS] arrange journal", LogKeyOf(old->first), LogKeyText(old->first)))
+            {
+                ++g_arrLines;
+                RateLogOut(sw_qd, "[ITEMS] arrange journal key=" + old->first + " ENDED early - " + N((long long)kItArrangeBoxCap) + " boxes are journalled and"
+                         " this one is the oldest; its next answer is the writer's box as it is (arrangeEvicted=" + N(g_arrEvicted) + ")");
+            }
+            g_itArrange.erase(old);
+        }
+        j = g_itArrange.insert(std::make_pair(key, ItArrangeJrn())).first;
+    }
+    ItArrangeJrn& jr = j->second;
+    if (jr.moves.empty() || (unsigned int)(now - jr.lastAt) >= kItArrangeKeepMs) { jr.moves.clear(); jr.over = 0; }   /* an old journal ends: this change starts a new one */
+    jr.lastAt = now;
+    if (jr.over != 0 || jr.moves.size() >= kItArrangeMovesCap) { jr.over = 1; ++g_arrOver; return; }
+    coopinv::HeldMove hm;
+    hm.op = e.op; hm.section.assign(e.section, strnlen(e.section, kSecCap)); hm.x = e.x; hm.y = e.y; hm.qty = e.quantity; hm.qtyBefore = e.qtyBefore;
+    hm.sid = (e.fields != 0) ? std::string(e.baseSid, strnlen(e.baseSid, kSidCap)) : sidHint;
+    if (hm.sid.empty() && (e.op == coopinv::kOpQty || e.op == coopinv::kOpSplit))
+    {   /* a count change or a split: the stack is still at its cell (InvNetHoldMove's read) */
+        void* b = ItBoxResolve(key.c_str());
+        ::Inventory* inv = (b != 0) ? ItBoxInventory(b) : 0;
+        std::vector<coopinv::Slot> live;
+        if (inv != 0 && InvNetRead(inv, &live) == 1)
+        {
+            const int at = coopinv::FindSlot(live, hm.section, hm.x, hm.y);
+            if (at >= 0) hm.sid = live[(size_t)at].sid;
+        }
+    }
+    if (hm.sid.empty() && e.op != coopinv::kOpCharges) { ++g_arrUnnamed; }   /* kept (it is counted), but it touches no record */
+    jr.moves.push_back(hm);
+    ++g_arrNoted;
+}
+/* 1 = an ordinary answer for the box is merged over this game's journal (*moves), coopinv::ArrangeApplies; an old journal ends here */
+int ItArrangeFor(const std::string& key, std::vector<coopinv::HeldMove>* moves)
+{
+    moves->clear();
+    std::map<std::string, ItArrangeJrn>::iterator j = g_itArrange.find(key);
+    if (j == g_itArrange.end()) return 0;
+    const unsigned int now = ::GetTickCount();
+    if ((unsigned int)(now - j->second.lastAt) >= kItArrangeKeepMs)
+    {   /* its answers came: the writer's box from now on (said, so a layout that changes at a later open is explained) */
+        ++g_arrExpired;
+        if (const int sw_qd = QuietLogDecide(&s_rlArrangeJrnLines, "[ITEMS] arrange journal", LogKeyOf(key), LogKeyText(key)))
+        {
+            ++g_arrLines;
+            RateLogOut(sw_qd, "[ITEMS] arrange journal key=" + key + " ended - " + N((long long)j->second.moves.size()) + " in-box change(s), the last "
+                     + N((long long)((unsigned int)(now - j->second.lastAt) / 1000u)) + " s ago (over " + N((long long)(kItArrangeKeepMs / 1000u))
+                     + " s); this answer is the writer's box as it is (arrangeExpired=" + N(g_arrExpired) + ")");
+        }
+        g_itArrange.erase(j);
+        return 0;
+    }
+    const int live = coopinv::ArrangeLive((int)j->second.moves.size(), j->second.over, j->second.lastAt, now, kItArrangeKeepMs);   /* 0: over its cap */
+    if (coopinv::ArrangeApplies(ItHandbackWaiting(key), g_boxApplyMerge, ItParityPullLive(key), ItHandbackNetOwed(key), live) == 0) return 0;
+    *moves = j->second.moves;
+    return 1;
+}
+void ItArrangeClear() { g_itArrange.clear(); }   /* the world teardown: the journals name the world that is going */
+/* ItParityApply, an ordinary answer merged over the journal: the line that says so, and this game's rows the box refused (an item gone) */
+void ItArrangeKeptSay(const std::string& key, long long ours, long long holders, const std::vector<int>& holderAt, const std::vector<int>& placed)
+{
+    long long oursLost = 0, holderRefused = 0;
+    for (size_t k = 0; k < holderAt.size() && k < placed.size(); ++k)
+    {
+        if (placed[k] == 1) continue;
+        if (holderAt[k] >= 0) ++holderRefused; else ++oursLost;
+    }
+    if (oursLost > 0)
+    {
+        g_arrLost += oursLost;
+        ErrorLog("[ITEMS] arrange merge LOST key=" + key + " - " + N(oursLost) + " of this game's row(s) were refused by the box although the"
+                 " layout check found room for them; those items are gone from this copy (the writer still has them; arrangeLost=" + N(g_arrLost) + ")");
+    }
+    if (const int sw_qd = QuietLogDecide(&s_rlArrangeApplyLines, "[ITEMS] arrange kept", LogKeyOf(key), LogKeyText(key)))
+    {
+        ++g_arrLines;
+        RateLogOut(sw_qd, "[ITEMS] arrange kept key=" + key + " - the writer's answer merged over this game's in-box changes: " + N(ours) + " row(s) of"
+                 " this game's at their own cells, " + N(holders) + " of the holder's" + (holderRefused > 0 ? " (" + N(holderRefused) + " refused by the box)" : std::string())
+                 + "; every count is the writer's, nothing is sent (arrangeMerged=" + N(g_arrMerged) + ")");
+    }
+}
+/* ItParityApply: the journal could not be merged (*why) - the answer goes in as it is, as before inventory-048 */
+void ItArrangePlainSay(const std::string& key, const std::string& why)
+{
+    ++g_arrPlain;
+    if (const int sw_qd = QuietLogDecide(&s_rlArrangeApplyLines, "[ITEMS] arrange NOT kept", LogKeyOf(key), LogKeyText(key)))
+    {
+        ++g_arrLines;
+        RateLogErr(sw_qd, "[ITEMS] arrange NOT kept key=" + key + " - " + why + "; the writer's answer goes in as it is and this game's in-box"
+                 " changes are undone on this copy (arrangePlain=" + N(g_arrPlain) + ")");
+    }
+}
 /* MAIN THREAD: a hand-back answered with contents, with the baseline saved when it asked: this game's box with the answer filling in
    around it - each record's count from the safety net's baseline when that was already there (coopinv::HandbackMerge), else from
    the moves held during the wait (coopinv::HandbackMergeHeld: a baseline read off the live box at the ask may already hold, or
@@ -46042,9 +46211,19 @@ int ItHandbackDimsOf(const cooppar::ParityItem& p, int* w, int* h)
   -2 = this game's box stands (ItHandbackKeepOwn, *why says why): the merged set does not fit, a footprint or a section could not
        be read, this game's box could not be read, a move made before the wait could not be taken out of the saved baseline, or (a
        fresh baseline) a held move could not be counted. */
+/* inventory-048: arrange != 0 - an ORDINARY answer (no hand-back, not the stored record's apply: ItArrangeFor decided it) merged over
+   this game's in-box changes on a box another game writes (coopinv::ArrangeMerge: no baseline, the holder's counts); the same returns,
+   the same layout. arrange 0: the hand-back's merge, exactly as before. */
 int ItHandbackMergeBuild(const cooppar::ParityBox& a, ::Inventory* inv, cooppar::ParityBox* merged,
-                         std::vector<coopinv::Slot>* holder, std::vector<int>* holderAt, std::string* why)
+                         std::vector<coopinv::Slot>* holder, std::vector<int>* holderAt, std::string* why,
+                         const std::vector<coopinv::HeldMove>* arrange = 0)
 {
+    std::vector<coopinv::Slot> base, now;
+    std::vector<coopinv::MergeRow> rows;
+    std::vector<coopinv::HeldMove> held;
+    int fresh = 0, mr = 0;
+    if (arrange == 0)
+    {
     if (a.status != cooppar::kParityStatusContents || (ItHandbackWaiting(a.key) == 0 && g_boxApplyMerge == 0)) return 0;   /* a hand-back's answer, or the stored box record at its apply */
     if (InvNetHoldUnsure(a.key) != 0)
     {
@@ -46052,8 +46231,9 @@ int ItHandbackMergeBuild(const cooppar::ParityBox& a, ::Inventory* inv, cooppar:
                " be taken out of it, one inside a pack, or another game's move the baseline could not take)";
         return -2;
     }
-    std::vector<coopinv::Slot> base, now;
     if (InvNetBaseOf(a.key, &base) == 0) return 0;
+    }
+    else if (a.status != cooppar::kParityStatusContents) return 0;
     if (InvNetRead(inv, &now) != 1) { *why = "this game's box could not be read item by item"; return -2; }
     holder->assign(a.items.size(), coopinv::Slot());
     for (size_t i = 0; i < a.items.size(); ++i)
@@ -46062,10 +46242,12 @@ int ItHandbackMergeBuild(const cooppar::ParityBox& a, ::Inventory* inv, cooppar:
         s.section = a.items[i].section; s.x = a.items[i].x; s.y = a.items[i].y;
         s.sid = a.items[i].baseSid; s.qty = a.items[i].quantity; s.charges = a.items[i].charges;
     }
-    std::vector<coopinv::MergeRow> rows;
-    std::vector<coopinv::HeldMove> held;
-    const int fresh = InvNetHoldFresh(a.key, &held);   /* 0.4.6 fix: a baseline read off the live box at the ask is not counted against */
-    const int mr = (fresh != 0) ? coopinv::HandbackMergeHeld(*holder, now, held, &rows) : coopinv::HandbackMerge(*holder, base, now, &rows);
+    if (arrange != 0) mr = coopinv::ArrangeMerge(*holder, now, *arrange, &rows);   /* never < 0: an unnamed move touches nothing */
+    else
+    {
+    fresh = InvNetHoldFresh(a.key, &held);   /* 0.4.6 fix: a baseline read off the live box at the ask is not counted against */
+    mr = (fresh != 0) ? coopinv::HandbackMergeHeld(*holder, now, held, &rows) : coopinv::HandbackMerge(*holder, base, now, &rows);
+    }
     if (mr < 0) { *why = "a move held during the wait could not be counted (no record or no count before it)"; return -2; }
     if (mr == 0) return 0;
     std::vector<cooppar::ParityItem> live;
@@ -46074,6 +46256,16 @@ int ItHandbackMergeBuild(const cooppar::ParityBox& a, ::Inventory* inv, cooppar:
                 && dw.size() == now.size()) ? 1 : 0;
     for (size_t j = 0; same != 0 && j < now.size(); ++j)
         if (live[j].section != now[j].section || live[j].x != now[j].x || live[j].y != now[j].y || live[j].baseSid != now[j].sid) same = 0;
+    if (same == 0 && arrange != 0)
+    {   /* inventory-048: as the hand-back's wait below, its own line */
+        if (const int sw_qd = QuietLogDecide(&s_rlArrangeApplyLines, "[ITEMS] arrange merge WAITS", LogKeyOf(a.key), LogKeyText(a.key)))
+        {
+            ++g_arrLines;
+            RateLogOut(sw_qd, "[ITEMS] arrange merge WAITS key=" + a.key + " - this game's items could not be read row for row; nothing is"
+                     " removed and the answer is asked again (the in-box changes stand meanwhile)");
+        }
+        return -1;
+    }
     if (same == 0)
     {
         if (const int sw_qd = QuietLogDecide(&s_rlHandbackMergeLines, "[BOXOWN] handback merge WAITS", LogKeyOf(a.key), LogKeyText(a.key)))
@@ -46143,6 +46335,7 @@ int ItHandbackMergeBuild(const cooppar::ParityBox& a, ::Inventory* inv, cooppar:
         merged->items.push_back(p); holderAt->push_back(-1);
     }
     merged->digest = cooppar::ParityDigestOf(merged->items);
+    if (arrange != 0) return 1;   /* inventory-048: ItArrangeKeptSay says it, after the swap */
     if (const int sw_qd = QuietLogDecide(&s_rlHandbackMergeLines, "[BOXOWN] handback merge key", LogKeyOf(a.key), LogKeyText(a.key)))
     {
         ++g_handbackMergeLines;
@@ -46272,8 +46465,14 @@ void ItParityApply(const cooppar::ParityBox& a)
     std::vector<coopinv::Slot> mergeHolder;
     std::vector<int> mergeHolderAt, mergePlaced;
     std::string keepWhy;
-    const int merging = ItHandbackMergeBuild(a, inv, &merged, &mergeHolder, &mergeHolderAt, &keepWhy);   /* this game's moves since the ask go on top */
+    /* inventory-048: an ordinary answer for a box this game changed in place (an Arrange, a merge or split inside it) is merged over
+       those changes while their journal lives - this game's cells stand, the writer's counts, nothing sent (ItArrangeFor) */
+    std::vector<coopinv::HeldMove> arrMoves;
+    const int arrange = ItArrangeFor(a.key, &arrMoves);
+    int merging = ItHandbackMergeBuild(a, inv, &merged, &mergeHolder, &mergeHolderAt, &keepWhy, (arrange != 0) ? &arrMoves : 0);   /* this game's moves since the ask go on top */
     if (merging == -1) { ItParityDefer(a.key); return; }
+    if (merging == -2 && arrange != 0) { ItArrangePlainSay(a.key, keepWhy); merging = 0; }   /* never the hand-back's keep-own: this game does not write the box */
+    if (merging == 0 && arrange != 0) ++g_arrAsIs;   /* the writer already has this game's cells (or no record was touched) */
     if (merging == -2)
     {   /* nothing is removed: ended as at a timeout; the moves since the baseline go out through the safety net before any pull */
         ItHandbackKeepOwn(a.key, keepWhy);
@@ -46284,6 +46483,21 @@ void ItParityApply(const cooppar::ParityBox& a)
     ShopSeqRebased(a.key, 0);   /* T-1451 design 3 (review fold S1): the box becomes the holder's - its needed numbers are settled (the swap's rebuild refills) */
     const int swapped = ItParitySwap(inv, (merging > 0) ? merged : a, &mergePlaced, &swapRan, (merging > 0) ? &removeFailed : 0);
     if (swapped < 0) { ItParityHoldNoMaker(a); return; }   /* the swap's own gate held it: nothing was removed - no retry, no hand-back */
+    if (merging > 0 && arrange != 0 && (swapRan == 0 || removeFailed > 0))
+    {   /* inventory-048: nothing of the answer was laid (the items that had left were put back at their own cells): this game's box stands
+           and the box is asked again (ItParityTick step 3, at most once per 5 s); the journal's end lets the next answer in as it is */
+        ++g_arrStood;
+        if (const int sw_qd = QuietLogDecide(&s_rlArrangeApplyLines, "[ITEMS] arrange swap STOOD", LogKeyOf(a.key), LogKeyText(a.key)))
+        {
+            ++g_arrLines;
+            RateLogErr(sw_qd, "[ITEMS] arrange swap STOOD key=" + a.key + " - " + std::string(swapRan == 0 ? "the box's items could not be read whole for the swap"
+                     " (or one was not at its own cell), so nothing was removed" : "an item did not leave the box; the ones that had left were put back")
+                     + "; this copy stands and the box is asked again (arrangeStood=" + N(g_arrStood) + ")");
+        }
+        if (removeFailed > 0 && win != 0) ItRefreshGuiPod(inv);
+        ItParityDefer(a.key);
+        return;
+    }
     if (merging > 0 && swapRan == 0)
     {
         ItHandbackKeepOwn(a.key, "the box's items could not be read whole for the swap, or one was not found at its own cell, so nothing"
@@ -46299,8 +46513,15 @@ void ItParityApply(const cooppar::ParityBox& a)
         if (win != 0) ItRefreshGuiPod(inv);
         return;
     }
-    ItHandbackApplied(a.key, swapped, (merging > 0) ? 1 : 0);   /* inv4 fold 4: the previous writer's contents are in - this game now publishes */
-    if (merging > 0)
+    ItHandbackApplied(a.key, swapped, (merging > 0 && arrange == 0) ? 1 : 0);   /* inv4 fold 4: the previous writer's contents are in - this game now publishes */
+    if (merging > 0 && arrange != 0)
+    {   /* inventory-048: a mirror's merge - no safety-net baseline, nothing owed, nothing sent: only the writer writes the box */
+        ++g_arrMerged;
+        long long ours = 0;
+        for (size_t k = 0; k < mergeHolderAt.size(); ++k) if (mergeHolderAt[k] < 0) ++ours;
+        ItArrangeKeptSay(a.key, ours, (long long)mergeHolderAt.size() - ours, mergeHolderAt, mergePlaced);
+    }
+    else if (merging > 0)
     {   /* the moves laid on top go out through the safety net, before any pull of the box */
         ItHandbackMergeDone(a.key, mergeHolder, mergeHolderAt, mergePlaced);
         ItHandbackOweNet(a.key, "this game's rows were laid on top of the holder's answer");
@@ -46341,7 +46562,7 @@ void ItParityApply(const cooppar::ParityBox& a)
     if (swapped != 0) { ++g_parityReplaced; ItSnapRecvNote(a.key); return; }   /* P94 fold 1 (review F1): only now has this game had the holder's contents */
     ++g_parityApplyMismatch;
     int& tries = g_parityRetryN[a.key];
-    const int again = coopown::HandbackReaskAfterMismatch((merging > 0) ? 1 : 0, tries);   /* a merged swap is not asked again */
+    const int again = coopown::HandbackReaskAfterMismatch((merging > 0 && arrange == 0) ? 1 : 0, tries);   /* a merged swap is not asked again (inventory-048: a mirror's merge sends nothing - asked once more, as a plain swap) */
     if (again != 0) { ++tries; ++g_parityRetries; ItParityAskOne(a.key); }
     else if (g_parityPull.erase(a.key) != 0) ++g_parityPullRefused;   /* P109: a pull whose swap did not match twice ends here */
     if (const int sw_qd = QuietLogDecide(&s_rlParityMismatchLines, "[PARITY] swap MISMATCH key", LogKeyOf(a.key), LogKeyText(a.key)))
@@ -46349,6 +46570,7 @@ void ItParityApply(const cooppar::ParityBox& a)
         ++g_parityMismatchLines;
         RateLogOut(sw_qd, "[PARITY] swap MISMATCH key=" + a.key + " holderItems=" + N((long long)a.items.size())
                  + " - the re-digest differs from the holder's; " + (again != 0 ? std::string("asked once more")
+                   : (merging > 0 && arrange != 0) ? std::string("an arrange merge: already re-asked, left as is")
                    : (merging > 0) ? std::string("a merged swap: not asked again - the safety net sends this game's rows from the box as it is")
                    : std::string("already re-asked, left as is")));
     }
@@ -50089,6 +50311,7 @@ void ItParityWorldTeardown()
     std::memset(g_grSettleState, 0, sizeof(g_grSettleState)); std::memset(g_grSettleLast, 0, sizeof(g_grSettleLast));
     std::memset(g_grSettlePolls, 0, sizeof(g_grSettlePolls));
     g_parityDeferKeys.clear();
+    ItArrangeClear();   /* inventory-048: the in-box journals name the world that is going */
     g_parityCopyQ.clear();   /* the copies name the world that is going */
     g_parityRetryN.clear();
     g_parityNoScratchKeys.clear(); g_paritySecAskers.clear(); g_parityHeldCursor.clear();   /* they name the world that is going */
