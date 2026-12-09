@@ -90,6 +90,23 @@ out). The 30 s window is kept **only** for changes that went to no request, as i
 | NIT 14: `arrange merge LOST` unthrottled | fixed: its own gate `s_rlArrangeLostLines`, still an error line |
 | NIT 15: hint asymmetry at the one-tick site | fixed: both halves get the ADD's record (else the REMOVE's) |
 
+## Third pass: the second review (Gemini 4 Neon) of the batch
+
+The user checked three claims against the tree and ruled them out: `HdSendHold` gates on `baseSid` only, not on `fields` (MAJOR 1); `HdOneTick` has one declaration (NIT 14a); `HdSendLand`'s 9th argument has its default (NIT 14b). A name-only `fe` keeps `fields == 0` on purpose: `fields = 1` would claim a read 0x2A block whose quality, charges and so on are zeros.
+
+| finding | what was done |
+|---|---|
+| MAJOR 2: `ItArrangeLand` had no `gen`, so a stale answer could land on a new journal of the same key | fixed: each link stores its journal's `gen`. An answer whose gen is not the live journal's is only counted (`stale`) and touches nothing |
+| MAJOR 3: a placement carried the count after a merge had raised it (`Qty -> Remove -> Add`), so the batch summed to more than exists | fixed: `coopinv::ArrangeWriterUnits` gives the count the writer holds at the old cell. That is the `qtyBefore` of the first count change before the object left, else the remove's count. The merge carries its own rise |
+| MAJOR 4: `ItArrangeDefer` could register half a pair (a pack half) | fixed: both halves are checked (pack, box, same key, room) before either is listed, and a failed second listing takes the first back out. A one-tick pair with a pack half is not journalled, not listed and not linked (`ItArrangePackPair`). It goes as before, counted `inPack` and `packPair` |
+| MAJOR 5: a merge whose gone stack drained to 0 (op 2) before its remove rang left that op 2 uncovered | fixed: `coopinv::ArrangeDrainedBy` finds that fall. It is matched by the count it drained, covered with the merge, and named with its record. In the journal `coopinv::ArrangeMergeUnitsOnce` folds it into the remove, so the units are counted once |
+| MAJOR 6: refusal and disconnect cleanup | checked: a refused HOLD leaves its LAND row open. The writer answers it, or its timer gives it up after `kSilentAskCap` silent re-asks. Both reach `ItArrangeLandAnswered`, and so does a peer that goes away. The one road with no answer was `HdEdge` (save start, load, leave), which drops the rows. `ItArrangeLandSweep` now answers every linked LAND whose row is gone as given up (line `arrange lands SWEPT`). The world's teardown clears every arrange table (`ItArrangeClear`). A HOLD granted after its LAND was refused sends the LAND again unlinked, which is harmless: that record already left the journal at the refusal |
+| MINOR 7: an Arrange repeated on an arranged box left a dead journal growing to the cap | fixed: a drain that sends nothing, leaves nothing unsent and has nothing out ends the journal (`IDLE` line, `idle`) |
+| MINOR 8: `ItArrangeHereAtEnd` scanned only rows from `i` on | fixed: the whole drain, as `ArrangeSends` groups it |
+| MINOR 9: an immediate one-tick move counted as `sent` but not as one of the `sends` | fixed: `ItArrangeLandLink(..., countSend = 1)` at the one-tick site counts it in both |
+| MINOR 10: tests | `t_inv048_arrange_send` 3b (the drained merge with its op 2, its journal units, a drained count that is not the rise, a fall that leaves units) and 4b (`Qty -> Remove -> Add`, and no rise first) |
+| NIT 11 / 12 | the dead `mv.push_back` is gone; `ItArrangeDeferredOn` bounds its key with `strnlen(key, kBoxKeyCap)` |
+
 ## Lines that prove it on the next in-game test (`shared_wastelands_log.txt`, the host)
 
 Press Arrange in slot 1's chest as the host, with slot 1's game present, then close and reopen the chest.
@@ -132,8 +149,9 @@ Press Arrange in slot 1's chest as the host, with slot 1's game present, then cl
 
 4. **On reopen**: `[PARITY] answer already here key=<key> …`, or a silent swap, and the layout is the arranged one.
 5. **REPORT**:
-   `itemArrange[noted,unnamed,inPack,over,evicted,expired,merged,asIs,plain,stood,lost,bulk,lines,boxes,sends,sent,notSent,exact,off,ended,same,unsent,drainFull,landFull]`.
+   `itemArrange[noted,unnamed,inPack,over,evicted,expired,merged,asIs,plain,stood,lost,bulk,lines,boxes,sends,sent,notSent,exact,off,ended,same,unsent,drainFull,landFull,stale,idle,swept,packPair]`.
    We want `sends == sent == exact`, `ended` ≥ 1, and `notSent`, `off`, `plain`, `stood`, `lost`, `drainFull`, `landFull` all 0.
+   `idle` rises by one for each Arrange pressed on a box that is already arranged. `stale` and `swept` are 0 in a plain test.
 
 Failure lines, each with its reason:
 
