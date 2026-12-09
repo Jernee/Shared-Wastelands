@@ -860,6 +860,8 @@ void t_inv046_handback_merge();
 void t_inv047_host_edits();
 void t_inv048_arrange();
 void t_inv048_arrange_send();
+void t_inv049_quick_transfer();
+void t_inv049_stuck_ask();
 void t_inv4_owner_writer();
 void t_inv4_one_writer_property();
 void t_loot2c_route_decisions();

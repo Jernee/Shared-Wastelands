@@ -232,6 +232,19 @@ inline int AskRowTimer(int kind, int granted, int landed, int landRowOpen, int o
     if (kind == 1 && silent >= cap) return kAtGiveUp;
     return kAtAsk;
 }
+/* inventory-049: THE ROW'S WALL CLOCK. AskRowTimer gives up only on silence: an answer of any kind resets `silent`, so a writer that
+   answers notWriter / busy on every re-ask kept the row open for good, and with it the box's request-open hold (coopbrec::
+   BoxLiveChoice) - the writer's record never went in (Iron Refinery IV, held=request-open for minutes). A granted HOLD with no LAND
+   has no timer at all. Every open row now ends once it has been open `capMs` (openMs: since it was first sent; re-asks keep the
+   same id and do not restart it), answered or not, with one exception: a granted HOLD whose item is still on this player's cursor
+   (the player is still carrying it - its drop lands it, an escape puts it back). 1 = give it up now, as the silent give-up does. */
+const unsigned int kAskOpenCapMs = 45000u;
+inline int AskRowStuck(int kind, int granted, int onCursor, unsigned int openMs, unsigned int capMs)
+{
+    if (openMs < capMs) return 0;
+    if (kind == 0 && granted != 0 && onCursor != 0) return 0;
+    return 1;
+}
 
 /* inventory-047: WHICH GAME A BOX REQUEST GOES TO, by the owner rule (before the area rule). live: the owner rung read now -
    kTsLiveHeld (another player's game writes it, liveSlot), kTsLiveMine / kTsLiveArea (this game writes it / not player-owned: the

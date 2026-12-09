@@ -9413,4 +9413,121 @@ void t_t1429_ground_diff()
     delete t;
 }
 
+/* inventory-049: THE QUICK TRANSFER (right-click, Shift+Right-Click) on a box another game writes - the click's shape and the request
+   it becomes (rcgive::ClickShape, QuickRequestOf, over the drain's own Decide / PieceRoad), the click's gate (ClickGate: a click there
+   that cannot be recorded never moves), and the row that cannot be a request put back (DroppedRowBack, and Decide's kBack road). */
+void t_inv049_quick_transfer()
+{
+    /* 1. the shape: our character -> their box is a GIVE, their box -> our character a TAKE; two windows neither or both ours: not this road */
+    if (rcgive::ClickShape(1, 0) != rcgive::kQsGive || rcgive::ClickShape(0, 1) != rcgive::kQsTake) Fail("shape: give / take");
+    if (rcgive::ClickShape(0, 0) != rcgive::kQsNotThisRoad || rcgive::ClickShape(1, 1) != rcgive::kQsNotThisRoad) Fail("shape: neither / both ours");
+    {   /* 2. the request: Shift+Right-Click of 5 steel bars off our stack of 8 into the chest - 5 calls, one row of 5 units; the box shows a
+           new object of 1 then four +1 rises on it (the 527.883 shape). One piece of 5, the record the same: a PAIR, asked as a drag's give */
+        rcgive::Piece pc[8];
+        int count = 0;
+        const unsigned long long bars = 0x579ULL;
+        if (rcgive::AddEntry(pc, &count, 8, bars, 0, 1, 0, 0) != 1) Fail("request: the new object counted");
+        for (int q = 1; q <= 4; ++q)
+            if (rcgive::AddEntry(pc, &count, 8, bars, 2, q + 1, q, 0) != 1) Fail("request: a rise counted");
+        const int same[1] = { 1 };
+        if (count != 1 || pc[0].gain != 5 || rcgive::Decide(5, 5, 0, pc, count, same) != rcgive::kPair) Fail("request: five units, one piece, paired");
+        const rcgive::QuickRequest q = rcgive::QuickRequestOf(rcgive::kQsGive, 0, 5, 5, 1);
+        if (q.dir != 1 || q.road != rcgive::kPrSplit || q.srcOp != 3 || q.units != 5) Fail("request: a give of 5 units off a stack that stays (op 3)");
+        /* the last units of the stack: the object left its cell - the whole object goes */
+        const rcgive::QuickRequest w = rcgive::QuickRequestOf(rcgive::kQsGive, 1, 5, 5, 1);
+        if (w.dir != 1 || w.road != rcgive::kPrWhole || w.srcOp != 1 || w.units != 5) Fail("request: the whole stack (op 1)");
+        /* a TAKE of two cactus onto our stack that held three: only the two gained units are asked for */
+        const rcgive::QuickRequest t = rcgive::QuickRequestOf(rcgive::kQsTake, 1, 5, 2, 1);
+        if (t.dir != 0 || t.road != rcgive::kPrMergedTake || t.units != 2) Fail("request: a take merged onto our stack - its gained units");
+        /* a piece the source cannot take back, or no shape: no request (it goes back) */
+        if (rcgive::QuickRequestOf(rcgive::kQsGive, 0, 5, 5, 0).road != rcgive::kPrNone || rcgive::QuickRequestOf(rcgive::kQsGive, 0, 5, 5, 0).units != 0)
+            Fail("request: not ready - no request");
+        if (rcgive::QuickRequestOf(rcgive::kQsNotThisRoad, 0, 5, 5, 1).road != rcgive::kPrNone) Fail("request: not this road - no request");
+    }
+    /* 3. the gate, before the engine moves anything */
+    {
+        using namespace rcgive;
+        if (ClickGate(1, kQsGive, 1, 1, 1) != kQgGo || ClickGate(1, kQsTake, 1, 1, 1) != kQgGo) Fail("gate: a recorded click on their box goes");
+        if (ClickGate(1, kQsNotThisRoad, 0, 0, 1) != kQgNotThisRoad) Fail("gate: their box and a character this game does not run - refused");
+        if (ClickGate(1, kQsGive, 0, 0, 1) != kQgUnread) Fail("gate: the item could not be read - refused");
+        if (ClickGate(1, kQsGive, 1, 0, 1) != kQgRowFull) Fail("gate: no row left - refused");
+        if (ClickGate(1, kQsGive, 1, 1, 0) != kQgOffMain || ClickGate(1, kQsNotThisRoad, 0, 0, 0) != kQgOffMain) Fail("gate: off the main thread - refused");
+        /* a box this game (or nobody) writes: the old rule, unchanged */
+        if (ClickGate(0, kQsNotThisRoad, 0, 0, 1) != kQgGo || ClickGate(0, kQsGive, 0, 0, 1) != kQgGo) Fail("gate: unchanged - an unrecorded click elsewhere goes");
+        if (ClickGate(0, kQsGive, 1, 0, 1) != kQgRowFull || ClickGate(0, kQsGive, 1, 1, 0) != kQgOffMain || ClickGate(0, kQsNotThisRoad, 0, 0, 0) != kQgGo)
+            Fail("gate: unchanged - the two old refusals");
+        /* the row cap is the gate's: the 33rd unit of one Shift+Right-Click finds its row full */
+        if (RowFull(32, 32) != 1 || ClickGate(1, kQsGive, 1, RowFull(32, 32) != 0 ? 0 : 1, 1) != kQgRowFull) Fail("gate: the 33rd unit is refused");
+        if (std::string(ClickGateName(kQgUnread)).find("could not be read") == std::string::npos) Fail("gate: the refusal says why");
+    }
+    /* 4. a request that cannot be formed is put back, never left standing */
+    {
+        using namespace rcgive;
+        if (DroppedRowBack(1, 1, 0, 1, 5) != kDbRaise) Fail("back: a give with nothing in the box - the units go back onto our stack");
+        if (DroppedRowBack(1, 1, 0, 0, 1) != kDbLost) Fail("back: our stack gone and nothing in the box - said lost");
+        if (DroppedRowBack(1, 1, 3, 1, 5) != kDbNone) Fail("back: changes seen in the box - their own road (not raised twice)");
+        if (DroppedRowBack(1, 0, 0, 1, 5) != kDbNone || DroppedRowBack(0, 1, 0, 1, 5) != kDbNone || DroppedRowBack(1, 1, 0, 1, 0) != kDbNone)
+            Fail("back: a take, a box this game writes, no units - nothing");
+        /* inside a pack, or a count that does not add up (a split the row did not see): the drain's back road, not a request */
+        Piece pc[4];
+        int count = 0, uncounted = 0;
+        if (AddEntry(pc, &count, 4, 0x10ULL, 0, 5, 0, 1) == 0) ++uncounted;
+        else Fail("back: a gain inside a pack is not listed");
+        if (Decide(5, 1, uncounted, pc, count, 0) != kBack) Fail("back: a pack half - back");
+        count = 0;
+        AddEntry(pc, &count, 4, 0x11ULL, 0, 3, 0, 0);
+        const int same[1] = { 1 };
+        if (Decide(5, 1, 0, pc, count, same) != kBack) Fail("back: 3 of 5 units seen - back");
+        const int other[1] = { 0 };
+        if (Decide(3, 1, 0, pc, count, other) != kBack) Fail("back: another record in the destination - back");
+    }
+}
+/* inventory-049: A STUCK ASK MUST NOT STARVE A BOX - the row's wall clock (coophold::AskRowStuck) over the silent give-up
+   (AskRowTimer), and the box's record let in at once (coopbrec::BoxLiveStuckRelease over BoxLiveChoice). */
+void t_inv049_stuck_ask()
+{
+    using namespace coophold;
+    const unsigned int cap = kAskOpenCapMs;
+    if (cap < 30000u || cap > 120000u) Fail("clock: the cap is under a minute or two, above a few re-asks");
+    /* 1. the rule */
+    if (AskRowStuck(1, 0, 0, cap - 1, cap) != 0 || AskRowStuck(0, 0, 0, 0, cap) != 0) Fail("clock: under the cap - kept");
+    if (AskRowStuck(1, 0, 0, cap, cap) != 1) Fail("clock: a LAND open the cap - ended");
+    if (AskRowStuck(0, 0, 1, cap, cap) != 1) Fail("clock: a HOLD never granted, item on the cursor - ended (the cursor item goes back)");
+    if (AskRowStuck(0, 1, 1, cap * 10u, cap) != 0) Fail("clock: a granted HOLD still on the player's cursor - kept (the drop lands it)");
+    if (AskRowStuck(0, 1, 0, cap, cap) != 1) Fail("clock: a granted HOLD no longer on the cursor - ended (it had no timer)");
+    /* 2. a writer that answers busy on every re-ask: `silent` is reset at each answer, so the silent give-up never comes; the clock does */
+    {
+        const unsigned int every = 3000u;
+        int silent = 0, gaveUp = 0, ended = 0;
+        unsigned int t = 0;
+        for (int step = 0; step < 200 && gaveUp == 0 && ended == 0; ++step)
+        {
+            t += every;
+            const int a = AskRowTimer(1, 0, 0, 0, 1, silent, kSilentAskCap);
+            if (a == kAtGiveUp) gaveUp = 1;
+            ++silent;      /* re-asked ... */
+            silent = 0;    /* ... and answered busy */
+            if (AskRowStuck(1, 0, 0, t, cap) != 0) ended = 1;
+        }
+        if (gaveUp != 0) Fail("clock: the silent give-up fired on a row that is answered");
+        if (ended == 0 || t < cap || t > cap + every) Fail("clock: the busy-answered LAND ends at the cap");
+    }
+    /* 3. the Iron Refinery IV: this game's box gen 151, the writer's record gen 168 held request-open, then after-request */
+    {
+        using namespace coopbrec;
+        if (BoxLiveChoice(1, 151u, 168u, 1, 0, 0, 0, 0) != kBlvHoldRequest) Fail("box: an open ask holds the record");
+        if (BoxLiveChoice(1, 151u, 168u, 0, 0, 0, BoxLiveAfterRequest(1, 168u, 168u, 500u), 0) != kBlvHoldAfterRequest) Fail("box: just after, it waits");
+        if (BoxLiveStuckRelease(1, 0) != 1) Fail("box: the stuck ask ended, none open - released");
+        if (BoxLiveStuckRelease(1, 1) != 0) Fail("box: another ask open now - its ordinary hold stands");
+        if (BoxLiveStuckRelease(0, 0) != 0) Fail("box: nothing ended by the clock - the ordinary wait stands");
+        const int rel = BoxLiveStuckRelease(1, 0);
+        const int open = (rel != 0) ? 0 : 1;
+        const int after = (rel != 0) ? 0 : BoxLiveAfterRequest(1, 168u, 168u, 500u);
+        if (BoxLiveChoice(1, 151u, 168u, open, 0, 0, after, 0) != kBlvApply) Fail("box: released - the writer's record goes in");
+        /* the other holds are untouched by the release */
+        if (BoxLiveChoice(1, 151u, 168u, open, 1, 0, after, 0) != kBlvHoldPending || BoxLiveChoice(1, 151u, 168u, open, 0, 1, after, 0) != kBlvHoldCursor)
+            Fail("box: a pending move / a cursor item still holds it");
+    }
+}
+
 }   /* namespace suite */

@@ -566,4 +566,81 @@ inline std::string BFacText(const BFac& f)
         + " built=" + std::to_string((long long)f.built) + " gateIn=" + std::to_string((long long)BFacGateIn(f));
 }
 
+/* ---- inventory-049: THE QUICK TRANSFER (right-click, Shift+Right-Click) ON A BOX ANOTHER GAME WRITES ----
+   The engine's quick transfer is InventoryGUI::RClickAutoTrade 0x713150. Shift+Right-Click is the same call made again by the
+   engine's shift loop 0x713D60, once per unit, while it answers OK. Every call goes through the right-click detour, before the engine
+   moves anything. A stack's source count is lowered with a raw write that rings nothing, so the call's own record (the row) is the
+   only thing that knows the source. A click on a box another game writes that is NOT recorded cannot become a request at the drain.
+   Before, it went ahead anyway: its box half reached the drain as a lone change and was dropped, and the unit it took off our
+   character was lost, or the unit it put on our character was duplicated.
+
+   The shape of a click: one side is one of this game's own characters, the other is not - a GIVE (our character is the source) or
+   a TAKE (our character is the destination). Anything else is not this road. */
+const int kQsNotThisRoad = 0, kQsGive = 1, kQsTake = 2;
+inline int ClickShape(int srcOurs, int dstOurs)
+{
+    if (srcOurs == dstOurs) return kQsNotThisRoad;
+    return (srcOurs != 0) ? kQsGive : kQsTake;
+}
+/* The request a recorded click becomes at the drain (ItRcGiveRun -> ItCrossTransfer, a drag's give / take road), per destination
+   object: dir 1 a GIVE (the source is our character, the other game is asked to take the units into the box), 0 a TAKE (the box is
+   the source, the other game is asked to hand the units over); srcOp 1 = the whole object left its source cell (the last unit), 3 =
+   units off a stack that stays (the raw-write arm). units: that object's share. A piece the source cannot take back is not a
+   request: it goes back (kPrNone). */
+struct QuickRequest { int dir; int srcOp; int units; int road; };
+const int kPrNone = -1;
+inline QuickRequest QuickRequestOf(int shape, int gone, int now, int gain, int ready)
+{
+    QuickRequest q;
+    q.dir = (shape == kQsGive) ? 1 : 0;
+    q.road = (shape == kQsNotThisRoad || gain <= 0 || ready == 0) ? kPrNone : PieceRoad(q.dir, gone, now, gain);
+    q.srcOp = (q.road == kPrSplit) ? 3 : 1;
+    q.units = (q.road == kPrNone) ? 0 : gain;
+    return q;
+}
+
+/* THE CLICK'S GATE, before the engine moves anything. heldBox: one of the two windows is a box another game writes (its verdict on
+   the main thread: kBoxHeld); shape: ClickShape; armed: the click's item was read (its object, cell, count and record); rowFree: a
+   row is left to record it (its own shift-click's open row, or a free one); onMain: the click is on the main thread.
+   0 = the click goes ahead (recorded when it is this road's). Otherwise the click is refused (the engine's own refusal result),
+   and the reason is returned. For a box this game or nobody writes, only the old two refusals apply, unchanged (off the main
+   thread with a click of this road, no row left). For a box another game writes, a click that cannot be recorded is refused too: an
+   unrecorded change there has no request form, so it would stay on this game's copy only. */
+const int kQgGo = 0, kQgOffMain = 1, kQgRowFull = 2, kQgNotThisRoad = 3, kQgUnread = 4;
+inline int ClickGate(int heldBox, int shape, int armed, int rowFree, int onMain)
+{
+    const int road = (shape != kQsNotThisRoad) ? 1 : 0;
+    if (heldBox == 0)
+    {
+        if (RefuseOffMain(road, onMain) != 0) return kQgOffMain;
+        return (RefuseUnrecorded(armed, rowFree != 0 ? 0 : -1) != 0) ? kQgRowFull : kQgGo;
+    }
+    if (onMain == 0) return kQgOffMain;
+    if (road == 0) return kQgNotThisRoad;
+    if (armed == 0) return kQgUnread;
+    return (rowFree == 0) ? kQgRowFull : kQgGo;
+}
+inline const char* ClickGateName(int g)
+{
+    return g == kQgGo ? "go" : g == kQgOffMain ? "off the main thread" : g == kQgRowFull ? "no row left to record it"
+         : g == kQgNotThisRoad ? "neither or both windows are this game's own characters (a box another game writes and a character this"
+                                 " game does not run: nothing of it is this game's to move)"
+         : g == kQgUnread ? "the clicked item could not be read (its section, cell, count or record)" : "?";
+}
+
+/* A RECORDED CLICK THAT DID NOT BECOME A JOB at the drain, on a box another game writes (heldBox). give: a GIVE; dstSeen: any change
+   rang in the destination inside the row's window, claimed by another road or not; srcStill: the source stack is still the object in
+   its cell; units: what the source lost. The raw write lowered our stack and nothing of it reached the box's writer:
+     kDbRaise - a give with nothing seen in the box: the units went nowhere a request can name, so they go back onto our stack (the
+                count is published from a live read, as a dropped row's is);
+     kDbLost  - a give whose stack is gone (the last unit left as itself and nothing in the box holds it) - said as an ERROR;
+     kDbNone  - anything else: a take (nothing of ours was lowered; our side's own changes keep their road), a change seen in the box
+                (another road has it, or it reaches the drain's lone-change arm, which says so), or a box this game writes. */
+const int kDbNone = 0, kDbRaise = 1, kDbLost = 2;
+inline int DroppedRowBack(int heldBox, int give, int dstSeen, int srcStill, int units)
+{
+    if (heldBox == 0 || give == 0 || dstSeen != 0 || units <= 0) return kDbNone;
+    return (srcStill != 0) ? kDbRaise : kDbLost;
+}
+
 }   /* namespace rcgive */
