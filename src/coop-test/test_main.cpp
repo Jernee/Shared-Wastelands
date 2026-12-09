@@ -53830,6 +53830,7 @@ const TestRow kTests[] =
     { "inv046_handback_merge",                                        t_inv046_handback_merge },
     { "inv047_host_edits",                                            t_inv047_host_edits },
     { "inv048_arrange",                                               t_inv048_arrange },
+    { "inv048_arrange_send",                                          t_inv048_arrange_send },
     { "inv2b_direct_writes",                                          t_inv2b_direct_writes },
     { "t608_npc_buy_gate",                                            t_t608_npc_buy_gate },
     { "t608_npc_buy_road",                                            t_t608_npc_buy_road },

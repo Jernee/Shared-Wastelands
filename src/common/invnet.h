@@ -587,13 +587,178 @@ inline int ArrangeUnitsOff(const std::vector<HeldMove>& moves)
         if (net.find(b->first) == net.end()) ++off;
     return off;
 }
-/* the journal of a box stands for an answer while it has moves, is not over its cap, and its last move is younger than keepMs (wrap-safe
-   ticks): the answers that race the change (the re-ask the drop queues, a LAND answered off its cell, the window's own ask) all come
-   inside it; an answer after it is the writer's box as it is (the writer never had the cells this game laid). */
-inline int ArrangeLive(int moves, int over, unsigned int lastAt, unsigned int now, unsigned int keepMs)
+/* the journal of a box stands for an answer while it has moves and is not over its cap, and
+   - a move of it is sent to the writer and not answered yet (pending): the writer's answers until then may still carry the old cells;
+   - or a move of it could not be sent (unsent: no request form, or the batch did not go) and its last move is younger than keepMs
+     (wrap-safe ticks): the answers that race it (the re-ask the drop queues, the window's own ask) come inside it.
+   Every move sent and answered exact, nothing unsent: the writer's box IS this layout - the journal ends (0), and every later answer
+   goes in as it is (it carries this game's cells). */
+inline int ArrangeLive(int moves, int over, int pending, int unsent, unsigned int lastAt, unsigned int now, unsigned int keepMs)
 {
     if (moves <= 0 || over != 0) return 0;
+    if (pending > 0) return 1;
+    if (unsent <= 0) return 0;
     return ((unsigned int)(now - lastAt) < keepMs) ? 1 : 0;
+}
+/* a move the writer refused, or landed off this game's cell (where != exact): its record is the writer's from now on - every journalled
+   move naming it leaves the journal, so ArrangeMerge lays the holder's rows of it. The moves removed. */
+inline int ArrangeDropRecord(std::vector<HeldMove>* moves, const std::string& sid)
+{
+    if (sid.empty()) return 0;
+    int dropped = 0;
+    std::vector<HeldMove> keep;
+    for (size_t k = 0; k < moves->size(); ++k) { if ((*moves)[k].sid == sid) ++dropped; else keep.push_back((*moves)[k]); }
+    if (dropped != 0) moves->swap(keep);
+    return dropped;
+}
+
+/* inventory-048 (second pass): THE ARRANGEMENT GOES TO THE WRITER, as the P105 requests a drag already makes - a HOLD of the item at
+   its old cell, then a LAND at its new one, inside the same box - never as a publication (only the writer writes the box). One
+   drain's in-box changes of one box, in ring order, each with the object it rang on (obj: compared only, never read; 0 = unknown, a
+   change on its own). Per object: its first remove (where it was) and its last add (where it is), when those are its first and last
+   moves. The moves the writer can be asked:
+   - a MOVED object (first a remove, last an add - a one-tick move, however often it went round): its old cell to its new one;
+   - a STACK MERGE: a GONE object (only removed) and a count rise on an object still here at the end, onto that stack's last cell,
+     how merged - the gone one's record unnamed (a remove reads no fields) or the same, its count the rise, or 0 (drained first);
+   - a GONE object and a NEW one (only added) of the same record and count (a re-add of another object): old cell to new cell;
+   - a move that ends where it began sends nothing (covered).
+   Anything else (a split, a count fall, a lone add or remove - units in from or out to a character, a change whose record is not
+   named) has no request form: counted in *unsent, and left to the journal as before.
+   out: every placement, then every merge (a merge's target stack may itself be placed by the batch). The caller sends every HOLD
+   before any LAND, so a cell another moved item leaves is empty on the writer by the time a LAND names it. Returns out->size(). */
+const int kArrSendPlace = 0, kArrSendMerge = 1;
+struct ArrangeOp
+{
+    int op;
+    std::string section; int x, y;
+    std::string sid;
+    int qty, qtyBefore;
+    unsigned long long obj;
+    ArrangeOp() : op(0), x(0), y(0), qty(0), qtyBefore(0), obj(0) {}
+};
+struct ArrangeSend
+{
+    int from;              /* the op the HOLD names: the item's old cell */
+    int to;                /* the op that names the LAND's record: the add, or the count rise of a merge */
+    int how;               /* kArrSendPlace / kArrSendMerge */
+    std::string sid;       /* the record */
+    std::string toSection; int toX, toY;
+    int units;
+    ArrangeSend() : from(-1), to(-1), how(0), toX(0), toY(0), units(0) {}
+};
+inline int ArrangeSameCell(const ArrangeOp& a, const ArrangeOp& b) { return (a.section == b.section && a.x == b.x && a.y == b.y) ? 1 : 0; }
+/* every add / remove of object group g is covered (sent, or a move that ends where it began) */
+inline void ArrangeCover(const std::vector<ArrangeOp>& ops, const std::vector<int>& grp, int g, std::vector<int>* covered)
+{
+    for (size_t i = 0; i < ops.size(); ++i)
+        if (grp[i] == g && (ops[i].op == kOpAdd || ops[i].op == kOpRemove)) (*covered)[i] = 1;
+}
+inline int ArrangeSends(const std::vector<ArrangeOp>& ops, std::vector<ArrangeSend>* out, int* unsent)
+{
+    out->clear();
+    *unsent = 0;
+    const int n = (int)ops.size();
+    std::vector<int> grp((size_t)n, -1), covered((size_t)n, 0);
+    std::map<unsigned long long, int> byObj;
+    int groups = 0;
+    for (int i = 0; i < n; ++i)
+    {
+        if (ops[(size_t)i].obj != 0)
+        {
+            std::map<unsigned long long, int>::const_iterator f = byObj.find(ops[(size_t)i].obj);
+            if (f != byObj.end()) { grp[(size_t)i] = f->second; continue; }
+            byObj[ops[(size_t)i].obj] = groups;
+        }
+        grp[(size_t)i] = groups++;
+    }
+    std::vector<int> firstMv((size_t)groups, -1), lastMv((size_t)groups, -1), origin((size_t)groups, -1), last((size_t)groups, -1), usedG((size_t)groups, 0);
+    for (int i = 0; i < n; ++i)
+    {
+        const int o = ops[(size_t)i].op;
+        if (o != kOpAdd && o != kOpRemove) continue;
+        const size_t g = (size_t)grp[(size_t)i];
+        if (firstMv[g] < 0) firstMv[g] = i;
+        lastMv[g] = i;
+    }
+    for (int g = 0; g < groups; ++g)
+    {
+        if (firstMv[(size_t)g] >= 0 && ops[(size_t)firstMv[(size_t)g]].op == kOpRemove) origin[(size_t)g] = firstMv[(size_t)g];
+        if (lastMv[(size_t)g] >= 0 && ops[(size_t)lastMv[(size_t)g]].op == kOpAdd) last[(size_t)g] = lastMv[(size_t)g];
+    }
+    std::vector<ArrangeSend> places, merges;
+    /* 1. moved objects */
+    for (int g = 0; g < groups; ++g)
+    {
+        const int a = origin[(size_t)g], b = last[(size_t)g];
+        if (a < 0 || b < 0) continue;
+        const std::string& sid = !ops[(size_t)b].sid.empty() ? ops[(size_t)b].sid : ops[(size_t)a].sid;
+        if (ArrangeSameCell(ops[(size_t)a], ops[(size_t)b]) == 0 && sid.empty()) continue;   /* no record named: not sent */
+        usedG[(size_t)g] = 1;
+        ArrangeCover(ops, grp, g, &covered);
+        if (ArrangeSameCell(ops[(size_t)a], ops[(size_t)b]) != 0) continue;
+        ArrangeSend s;
+        s.from = a; s.to = b; s.how = kArrSendPlace; s.sid = sid;
+        s.toSection = ops[(size_t)b].section; s.toX = ops[(size_t)b].x; s.toY = ops[(size_t)b].y;
+        s.units = (ops[(size_t)b].qty > 0) ? ops[(size_t)b].qty : ops[(size_t)a].qty;
+        places.push_back(s);
+    }
+    /* 2. stack merges: a count rise on an object here at the end, fed by a gone object - its exact count first, then a drained one */
+    for (int pass = 0; pass < 2; ++pass)
+        for (int i = 0; i < n; ++i)
+        {
+            const ArrangeOp& q = ops[(size_t)i];
+            if (covered[(size_t)i] != 0 || q.op != kOpQty || q.qtyBefore <= 0 || q.qty <= q.qtyBefore) continue;
+            const int tg = grp[(size_t)i];
+            if (lastMv[(size_t)tg] >= 0 && last[(size_t)tg] < 0) continue;   /* the stack itself is gone at the end */
+            const int at = (last[(size_t)tg] >= 0) ? last[(size_t)tg] : i;   /* the stack's last cell */
+            const std::string& sid = !q.sid.empty() ? q.sid : ops[(size_t)at].sid;
+            if (sid.empty()) continue;
+            const int d = q.qty - q.qtyBefore;
+            for (int g = 0; g < groups; ++g)
+            {
+                const int a = origin[(size_t)g];
+                if (g == tg || usedG[(size_t)g] != 0 || a < 0 || last[(size_t)g] >= 0) continue;
+                const ArrangeOp& r = ops[(size_t)a];
+                if (!r.sid.empty() && r.sid != sid) continue;
+                if (pass == 0 ? (r.qty != d) : (r.qty > 0)) continue;
+                usedG[(size_t)g] = 1;
+                ArrangeCover(ops, grp, g, &covered);
+                covered[(size_t)i] = 1;
+                ArrangeSend s;
+                s.from = a; s.to = i; s.how = kArrSendMerge; s.sid = sid;
+                s.toSection = ops[(size_t)at].section; s.toX = ops[(size_t)at].x; s.toY = ops[(size_t)at].y; s.units = d;
+                merges.push_back(s);
+                break;
+            }
+        }
+    /* 3. a gone object and a new one: the same record (or the gone one unnamed) and the same count */
+    for (int g = 0; g < groups; ++g)
+    {
+        const int a = origin[(size_t)g];
+        if (usedG[(size_t)g] != 0 || a < 0 || last[(size_t)g] >= 0) continue;
+        for (int h = 0; h < groups; ++h)
+        {
+            const int b = last[(size_t)h];
+            if (h == g || usedG[(size_t)h] != 0 || b < 0 || origin[(size_t)h] >= 0) continue;
+            if (ops[(size_t)b].sid.empty() || ops[(size_t)b].qty != ops[(size_t)a].qty) continue;
+            if (!ops[(size_t)a].sid.empty() && ops[(size_t)a].sid != ops[(size_t)b].sid) continue;
+            usedG[(size_t)g] = 1; usedG[(size_t)h] = 1;
+            ArrangeCover(ops, grp, g, &covered); ArrangeCover(ops, grp, h, &covered);
+            if (ArrangeSameCell(ops[(size_t)a], ops[(size_t)b]) == 0)
+            {
+                ArrangeSend s;
+                s.from = a; s.to = b; s.how = kArrSendPlace; s.sid = ops[(size_t)b].sid;
+                s.toSection = ops[(size_t)b].section; s.toX = ops[(size_t)b].x; s.toY = ops[(size_t)b].y; s.units = ops[(size_t)b].qty;
+                places.push_back(s);
+            }
+            break;
+        }
+    }
+    for (int i = 0; i < n; ++i)
+        if (covered[(size_t)i] == 0 && ops[(size_t)i].op != kOpCharges) ++*unsent;   /* a charges change moves nothing */
+    *out = places;
+    out->insert(out->end(), merges.begin(), merges.end());
+    return (int)out->size();
 }
 /* an ordinary answer (not a hand-back's, not the stored record's own apply, not a pull, no rows owed to the safety net - each has its
    own merge or bookkeeping) is merged over the box's live journal. 1 = merge; 0 = the answer's road as before. */

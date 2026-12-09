@@ -231,6 +231,7 @@ static swlogbudget::Gate s_rlHandbackMergeLines;   /* [BOXOWN] handback merge WA
 static swlogbudget::Gate s_rlArrangeLines;   /* [ITEMS] arrange box (inventory-048: the drain's bulk line per box) */
 static swlogbudget::Gate s_rlArrangeApplyLines;   /* [ITEMS] arrange kept / NOT kept / swap STOOD / merge WAITS (inventory-048) */
 static swlogbudget::Gate s_rlArrangeJrnLines;   /* [ITEMS] arrange journal (inventory-048: a journal ended or evicted) */
+static swlogbudget::Gate s_rlArrangeLostLines;   /* [ITEMS] arrange merge LOST (inventory-048: this game's rows the box refused) */
 static swlogbudget::Gate s_rlHandbackNetOwedFull;   /* [BOXOWN] handback rows owed */
 static swlogbudget::Gate s_rlHandbackOwedLines;   /* [BOXOWN] handback rows owed */
 static swlogbudget::Gate s_rlHdLines;   /* [ITEMS] hd line */
@@ -320,6 +321,7 @@ void InvNetHoldEnd(const std::string& boxKey);
 int InvNetHoldMove(const std::string& key, long seq, const ItemMoveMsg& m, int qtyBefore, const std::string& sidHint);
 std::string InvNetHoldSay(int hm);
 std::string ItArrangeReportTok();   /* inventory-048: defined beside ItHandbackMergeBuild (the REPORT line reads it first) */
+void ItArrangeLandAnswered(unsigned int landId, int ok, int landHas, int where);   /* inventory-048: a LAND of an in-box move answered (HdNoteConfirm, HdAskTick) */
 void InvNetHoldFollow(const ItemMoveMsg& m, int ok);
 /* 1 = the box's stored record is not decided yet at this load, so its moves wait (defined beside the box records below) */
 int BoxApplyHolds(const char* key);
@@ -28815,7 +28817,7 @@ int HdHeldDropSplit(unsigned int holdId, const ItEntry& src, unsigned int srcUid
     HdSendLand(id, cur.section, cur.x, cur.y, placed, coophold::HowAtDrop(1, merged, 0, 0), 0, toBox, toBox);
     return 1;
 }
-void HdOneTick(const ItEntry& src, const ItEntry& dst, unsigned int uid)
+unsigned int HdOneTick(const ItEntry& src, const ItEntry& dst, unsigned int uid)   /* inventory-048: the LAND's id (0 = no HOLD went) */
 {
     const int split = (src.op == 3) ? 1 : 0;
     int units = (split != 0) ? src.quantity : (dst.quantity > 0 ? dst.quantity : src.quantity);
@@ -28825,10 +28827,11 @@ void HdOneTick(const ItEntry& src, const ItEntry& dst, unsigned int uid)
     const int sdClamp = ItClampFor(dst.item, &sdQ0, &sdP, &sdE, &sdLeft);
     if (sdClamp != 0) units = splitdrop::SendCount(1, sdP, units);
     const unsigned int id = HdSendHold(src, uid, units, (split != 0 || sdClamp != 0) ? 0 : 1, dst, 0);   /* an ADD's 0x2A block names the record */
-    if (id == 0) return;
+    if (id == 0) return 0;
     const std::string toBox = (src.kind == kKindBox && dst.kind == kKindBox && std::strcmp(src.boxKey, dst.boxKey) != 0) ? std::string(dst.boxKey) : std::string();
-    HdSendLand(id, dst.section, dst.x, dst.y, units, coophold::kHowPlaced, 0, toBox, toBox);   /* T-159: the target box is re-asked too on a non-exact answer */
+    const unsigned int land = HdSendLand(id, dst.section, dst.x, dst.y, units, coophold::kHowPlaced, 0, toBox, toBox);   /* T-159: the target box is re-asked too on a non-exact answer */
     if (sdClamp != 0) SdLeftQueue(src, uid, ItBoxVerdict(src), sdQ0, sdP, sdE, sdLeft, dst, 0);
+    return land;
 }
 /* THE ENGINE'S MERGE AT A DROP (15.3): the stack at the target square is removed (op 1, a DIFFERENT object at the same square of the
    same container) and its units folded into the incoming object (op 2 on it), which is then filed there (op 0). Those halves belong
@@ -29110,6 +29113,7 @@ int HdNoteConfirm(const ItemConfirmMsg& cf)
     const int otherBox = (a.kind == 1 && a.rq.ownerUid == 0 && a.rq.takerUid == 0 && !a.rq.takerBoxKey.empty() && a.rq.takerBoxKey != a.rq.ownerBoxKey
                           && key2 == a.rq.takerBoxKey) ? 1 : 0;   /* T-159: a LAND into another box - key2 is that box */
     HdDone(a);
+    ItArrangeLandAnswered(a.id, cf.ok, cf.landHas, cf.landWhere);   /* inventory-048: an Arrange's move - exact keeps its cells, else the writer's stand */
     {   /* fold 1 (HIGH-1): its HOLD row is done now, granted or not - nothing else ends a hold that was never granted */
         const int h = HdAskFind(a.holdId);
         if (h >= 0 && g_hdAsk[h].kind == 0)
@@ -29159,7 +29163,11 @@ void HdAskTick(unsigned int now)
             const std::string key2 = a.reaskKey2;
             const unsigned int hid = (a.kind == 0) ? a.id : a.holdId;
             for (int j = 0; j < kHdAskCap; ++j)
-                if (g_hdAsk[j].used != 0 && g_hdAsk[j].done == 0 && g_hdAsk[j].kind == 1 && g_hdAsk[j].holdId == hid) HdDone(g_hdAsk[j]);
+                if (g_hdAsk[j].used != 0 && g_hdAsk[j].done == 0 && g_hdAsk[j].kind == 1 && g_hdAsk[j].holdId == hid)
+                {
+                    HdDone(g_hdAsk[j]);
+                    ItArrangeLandAnswered(g_hdAsk[j].id, 0, 0, 0);   /* inventory-048: given up - an Arrange's move is not kept (the box is re-read) */
+                }
             if (hold != 0 && hold->done == 0) HdDone(*hold);
             HdDone(a);
             ++g_hdA[kHdAGaveUpSilent];
@@ -31599,7 +31607,12 @@ void BoxJrnLedPick(const ItEntry& re, int slot);   /* below */
 /* inventory-048: this game's own in-box changes on a box another game writes, journalled for the answer they race (defined beside
    ItHandbackMergeBuild) - road: kArrRoadOneTick a HOLD + LAND inside the box, kArrRoadOwner / kArrRoadArea a lone change */
 const int kArrRoadOneTick = 0, kArrRoadOwner = 1, kArrRoadArea = 2;
-void ItArrangeNote(const ItEntry& e, const std::string& sidHint, int road);
+int ItArrangeNote(const ItEntry& e, const std::string& sidHint, int road);   /* the journal index of the change, -1 = not journalled */
+int ItArrangeDrainNote(const ItEntry& e, int jrnAt, int oneTick, unsigned int uid);   /* listed for this drain's batch of its box */
+int ItArrangeDefer(const ItEntry& rm, int jrm, const ItEntry& add, int jadd, unsigned int uid);   /* a one-tick move held back for the batch */
+int ItArrangeDeferredOn(const char* key);
+void ItArrangeLandLink(const std::string& key, const std::string& sid, unsigned int landId);
+void ItArrangeSendFlush();
 void ItArrangeBulkFlush();
 /* MAIN THREAD (the drain): a remove or a count change reads no fields - its record is named from this drain's ADD of the same object
    (an Arrange's re-add, a take's ADD), as the held arm below names it; pointer compares only, "" when nothing names it */
@@ -32253,13 +32266,21 @@ void ItemsTickDrain()
         if (s_consumed[k] != 0) continue;     // the ADD half of a cross-ownership pair - handled at its REMOVE
         if (s_cov[k] != 0) { ++g_bagOp0Covered; continue; }   /* bag23 fold (review R3) drop: this pass's op-0 add of the pack carries it */
         if (cur.item != 0 && ItLootLeakGuard(cur.item, cur.op) != 0) continue;
-        if (s_hd[k] >= 0 && cur.kind == kKindBox && g_ring[idx[s_hd[k]]].kind == kKindBox && g_ring[idx[s_hd[k]]].box == cur.box)
-        {   /* inventory-048: a HOLD + LAND inside one box (an Arrange's cell-to-cell move) is this game's in-box change too - the writer may
-               land it off this cell, and the answer that follows must not lay the old cell back */
+        if (s_hd[k] >= 0 && s_box[k] == kBoxHeld && cur.kind == kKindBox && g_ring[idx[s_hd[k]]].kind == kKindBox && g_ring[idx[s_hd[k]]].box == cur.box
+            && std::strcmp(cur.boxKey, g_ring[idx[s_hd[k]]].boxKey) == 0)
+        {   /* inventory-048: a HOLD + LAND inside one box another game writes (s_box kBoxHeld - HdOneTickOk's HdEligible admits no box this game
+               writes): an Arrange's cell-to-cell move. Journalled (both halves, the ADD's record), then a whole item's move is HELD BACK for
+               the box's batch at the drain's end (ItArrangeSendFlush: every HOLD of the box before any LAND, so the cell it goes to is empty
+               on the writer when its LAND comes); a split's, or a drop the engine split (the clamp record names this ADD), goes now as
+               before. Its LAND is linked to the journal either way: a refusal or a landing elsewhere drops its record from the journal. */
             const ItEntry& hdAdd = g_ring[idx[s_hd[k]]];
-            ItArrangeNote(cur, (cur.fields != 0) ? std::string(cur.baseSid, strnlen(cur.baseSid, kSidCap))
-                                                 : (hdAdd.fields != 0 ? std::string(hdAdd.baseSid, strnlen(hdAdd.baseSid, kSidCap)) : std::string()), kArrRoadOneTick);
-            ItArrangeNote(hdAdd, std::string(), kArrRoadOneTick);
+            const std::string hdSid = (hdAdd.fields != 0) ? std::string(hdAdd.baseSid, strnlen(hdAdd.baseSid, kSidCap))
+                                    : (cur.fields != 0 ? std::string(cur.baseSid, strnlen(cur.baseSid, kSidCap)) : std::string());
+            const int jRm = ItArrangeNote(cur, hdSid, kArrRoadOneTick);
+            const int jAdd = ItArrangeNote(hdAdd, hdSid, kArrRoadOneTick);
+            if (cur.op == 1 && (g_sdDrop.ready == 0 || g_sdDrop.placed != hdAdd.item) && ItArrangeDefer(cur, jRm, hdAdd, jAdd, s_uid[k]) != 0) continue;
+            ItArrangeLandLink(std::string(cur.boxKey, strnlen(cur.boxKey, kBoxKeyCap)), hdSid, HdOneTick(cur, hdAdd, s_uid[k]));
+            continue;
         }
         if (s_hd[k] >= 0) { HdOneTick(cur, g_ring[idx[s_hd[k]]], s_uid[k]); continue; }   /* P105 build 2: HOLD + LAND (the ADD's slot is freed at its own turn) */   /* loot2c: a registered research copy never reaches the wire (lootInjectLeak) */
         /* units lifted off our own stack and dropped into a container another game writes: the give road (ownpick::SplitDropRoad);
@@ -32579,7 +32600,7 @@ void ItemsTickDrain()
                    inventory-047: with a HOLD / LAND of ours open on the box (the drag this change came with, sent to that slot -
                    ItemRequestTargetSlot's owner rule) the change rides it: the writer applies the drop, and the re-ask below waits
                    for that answer (ItBoxHasPendingMoves). Only a change nothing carries is booked boxOwnerUnpaired. */
-                const int rides = coophold::LoneChangeRides(HdBoxPending(cur.boxKey), s_ownSlot[k]);
+                const int rides = coophold::LoneChangeRides((HdBoxPending(cur.boxKey) != 0 || ItArrangeDeferredOn(cur.boxKey) != 0) ? 1 : 0, s_ownSlot[k]);   /* inventory-048: or one held back for this drain's batch */
                 if (rides != 0) ++g_boxOwnerRides; else ++g_boxOwnerUnpaired;
                 if (const int sw_qd = QuietLogDecide(&s_rlOwnUnpairedLines, "[ITEMS] box", LogKeyOf(cur.boxKey), LogKeyText(cur.boxKey)))
                 {
@@ -32593,13 +32614,13 @@ void ItemsTickDrain()
                 }
                 ItBoxTraceDrop(cur, rides != 0 ? "a change to another player's box riding an open P105 request to its writer (boxOwnerRides)"
                                                : "a lone change to another player's box, whose game is here and writes it (boxOwnerUnpaired)");
-                ItArrangeNote(cur, ItDrainSidHint(cur, idx, n, k), kArrRoadOwner);   /* inventory-048: the change stands here; the answer is merged over it */
+                ItArrangeDrainNote(cur, ItArrangeNote(cur, ItDrainSidHint(cur, idx, n, k), kArrRoadOwner), 0, 0);   /* inventory-048: journalled, and into this drain's batch (a move it makes goes to the writer) */
                 ItDropReask(cur.boxKey, kDropReaskOwnerLone);   /* T-608 / T-534: our copy is apart now - its writer is asked (after any open request) */
             }
             else if (v == kBoxHeld)
             {
                 ++g_boxUnpaired; /* PROBE P145 BEGIN */ ItP145BoxDropSay(cur); /* PROBE P145 END */ ItDropReask(cur.boxKey, kDropReaskLone); ItBoxTraceDrop(cur, "a lone change to a box another game writes (boxUnpaired)");
-                ItArrangeNote(cur, ItDrainSidHint(cur, idx, n, k), kArrRoadArea);   /* inventory-048: as the owner arm above */
+                ItArrangeDrainNote(cur, ItArrangeNote(cur, ItDrainSidHint(cur, idx, n, k), kArrRoadArea), 0, 0);   /* inventory-048: as the owner arm above */
             }
             else if (v == kBoxNoNotebook)
             {
@@ -32713,6 +32734,7 @@ void ItemsTickDrain()
     ItOwnSplitFlush();  /* units lifted off our own stack: its new count, after every move this drain sent */
     ItChargeRelease();  /* T-164 B4-1: charges no pending claimed - logged pending=none */
     SdLapse();   /* T-1417 (D1): a split no drop road took */
+    ItArrangeSendFlush();   /* inventory-048: each box's in-box moves to its writer, one batch (every HOLD, then every LAND) */
     ItArrangeBulkFlush();   /* inventory-048: one line per box this drain changed in bulk (journalled or not) */
 }
 
@@ -46066,73 +46088,133 @@ int ItHandbackDimsOf(const cooppar::ParityItem& p, int* w, int* h)
     return 1;
 }
 /* inventory-048 (Arrange in another player's box snaps back): THIS GAME'S OWN IN-BOX CHANGES ON A BOX ANOTHER GAME WRITES. Kenshi's
-   Arrange reaches the drain through the hooked section add / remove / addQuantity like any other change (the 714.402 drain: HOLD + LAND
-   per one-tick move, the rest lone op 0 / 1 / 2 riding the open request), but none of it is a cursor hold, so no hand-back journal
-   saw it, and the answer the drop's re-ask brings back (the writer never had the lone changes) went in as a plain swap: the layout came
-   back with the window open. Each such change is journalled here per box, as the hand-back holds its moves (coopinv::HeldMove), and an
-   ordinary answer is merged over the journal while it lives (coopinv::ArrangeMerge: this game's cells for the records it touched, the
-   holder's counts for every record). This game still publishes nothing about the box: only the writer writes its record. A journal
-   lives kItArrangeKeepMs after its last change, so every answer that races the change (the re-ask, a LAND answered off its cell, the
-   window's own ask) is merged; an answer after that is the writer's box as it is. MAIN THREAD (the drain, ItParityApply). */
+   Arrange reaches the drain through the hooked section add / remove / addQuantity like any other change (the 714.402 drain: a
+   remove + add of one object per moved item, a remove + count rise per stack merge), none of it through the cursor. Two things
+   are done with those changes:
+   1. THEY GO TO THE WRITER (second pass). Per box, at the drain's end, the moves they make (coopinv::ArrangeSends: a moved object,
+      a stack merge, a re-added object) are sent as the P105 requests a drag already makes inside one box - a HOLD of the item at its
+      old cell, a LAND at its new one - as ONE batch: every HOLD first, then every placement's LAND, then every merge's
+      (ItArrangeSendFlush). The writer lifts every moved item before it puts any down, so each LAND finds its cell empty and lands
+      exact; its own publication then carries the new layout, and the box's record keeps it across a reopen. This game publishes
+      nothing about the box: requests only, as for a drag. A box's one-tick moves are held back from their ring turn for this
+      (sent one by one, as before, they lift and land in turn, and a LAND whose cell the next item still fills lands back on its old
+      cell). A batch the request table cannot take whole (coophold::BatchRoomOk, at most kItArrangeSendCap moves) is NOT sent: its
+      one-tick moves go as before (HdOneTick), and the line says so.
+   2. THEY ARE JOURNALLED per box (coopinv::HeldMove), and an ordinary answer is merged over the journal while it lives
+      (coopinv::ArrangeMerge: this game's cells for the records it touched, the holder's counts for every record). It lives while a
+      LAND of it is unanswered, or while a change of it went to no request and its last change is younger than kItArrangeKeepMs
+      (coopinv::ArrangeLive). A LAND answered exact keeps its record's cells (the writer has them); one refused or landed elsewhere
+      takes its record out of the journal (ItArrangeLandAnswered), so the writer's cell for it stands. Every LAND answered exact and
+      nothing unsent: the journal ENDS - the writer's box is this layout.
+   MAIN THREAD (the drain, ItParityApply, HdNoteConfirm, HdAskTick). */
 struct ItArrangeJrn
 {
     std::vector<coopinv::HeldMove> moves;
     unsigned int lastAt;
-    int over;   /* 1 = past kItArrangeMovesCap: no answer is merged over it (said in the drain's bulk line) */
-    ItArrangeJrn() : lastAt(0), over(0) {}
+    unsigned int gen;   /* this journal's number (a drain's indexes into moves are only good for the journal they were taken in) */
+    int over;           /* 1 = past kItArrangeMovesCap: no answer is merged over it (said in the drain's bulk line, and at the answer) */
+    int pending;        /* LANDs of its moves sent to the writer and not answered yet */
+    int unsent;         /* its changes that went to no request (no request form, the batch did not go, a HOLD not sent) */
+    long long exact, off;   /* its LANDs answered exact / refused or landed elsewhere */
+    ItArrangeJrn() : lastAt(0), gen(0), over(0), pending(0), unsent(0), exact(0), off(0) {}
 };
-struct ItArrangeBulk { long long ops, noted, unnamed, inPack, over, op[5], road[3]; };
+struct ItArrangeBulk
+{
+    long long ops, noted, unnamed, inPack, over, op[5], road[3];
+    long long sends, sent, unsent, named, off;   /* the moves the batch found / LANDs sent; changes with no request; records named at the flush; records not a pure rearrangement */
+    int notSent;   /* 1 = the batch did not fit the request table: nothing of it was sent */
+    int avail, open;   /* the table when it did not fit */
+    ItArrangeBulk() : ops(0), noted(0), unnamed(0), inPack(0), over(0), sends(0), sent(0), unsent(0), named(0), off(0), notSent(0), avail(0), open(0)
+    {
+        for (int i = 0; i < 5; ++i) op[i] = 0;
+        for (int i = 0; i < 3; ++i) road[i] = 0;
+    }
+};
+/* this drain's in-box changes of one box, in ring order, for the batch: the ring entry (copied - its slot is freed in the send loop),
+   its journal move (jrnAt into the journal numbered gen; -1 none) and, for a one-tick pair held back, 1 = its REMOVE, 2 = its ADD
+   (always the next row) */
+struct ItArrangeDrainOp { ItEntry e; int jrnAt; unsigned int gen; int oneTick; unsigned int uid; };
+struct ItArrangeLand { std::string key, sid; };
 std::map<std::string, ItArrangeJrn> g_itArrange;
 std::map<std::string, ItArrangeBulk> g_itArrangeBulk;   /* this drain's changes per box, for its one bulk line (ItArrangeBulkFlush) */
-const size_t kItArrangeBoxCap = 32, kItArrangeMovesCap = 256;
+std::map<std::string, std::vector<ItArrangeDrainOp> > g_itArrangeDrain;   /* this drain's changes per box, for the batch (ItArrangeSendFlush) */
+std::map<unsigned int, ItArrangeLand> g_itArrangeLand;   /* a sent LAND's id -> its box and record (ItArrangeLandAnswered) */
+const size_t kItArrangeBoxCap = 32, kItArrangeMovesCap = 256, kItArrangeDrainCap = 512, kItArrangeLandCap = 128;
+const int kItArrangeSendCap = 24;   /* moves per batch: the writer's hold table is kHdHoldCap (32) and must take them all at once */
 const unsigned int kItArrangeKeepMs = 30000;
+unsigned int g_itArrangeGen = 0;
 long long g_arrNoted = 0, g_arrUnnamed = 0, g_arrInPack = 0, g_arrOver = 0, g_arrEvicted = 0, g_arrExpired = 0, g_arrMerged = 0,
           g_arrAsIs = 0, g_arrPlain = 0, g_arrStood = 0, g_arrLost = 0, g_arrBulk = 0, g_arrLines = 0;
+long long g_arrSends = 0, g_arrSent = 0, g_arrNotSent = 0, g_arrExact = 0, g_arrOff = 0, g_arrEnded = 0, g_arrSame = 0, g_arrUnsent = 0,
+          g_arrDrainFull = 0, g_arrLandFull = 0;
 std::string ItArrangeReportTok()
 {
-    return " itemArrange[noted,unnamed,inPack,over,evicted,expired,merged,asIs,plain,stood,lost,bulk,lines,boxes]=" + N(g_arrNoted) + "," + N(g_arrUnnamed)
+    return " itemArrange[noted,unnamed,inPack,over,evicted,expired,merged,asIs,plain,stood,lost,bulk,lines,boxes,sends,sent,notSent,exact,off,ended,"
+           "same,unsent,drainFull,landFull]=" + N(g_arrNoted) + "," + N(g_arrUnnamed)
            + "," + N(g_arrInPack) + "," + N(g_arrOver) + "," + N(g_arrEvicted) + "," + N(g_arrExpired) + "," + N(g_arrMerged) + "," + N(g_arrAsIs)
-           + "," + N(g_arrPlain) + "," + N(g_arrStood) + "," + N(g_arrLost) + "," + N(g_arrBulk) + "," + N(g_arrLines) + "," + N((long long)g_itArrange.size());
+           + "," + N(g_arrPlain) + "," + N(g_arrStood) + "," + N(g_arrLost) + "," + N(g_arrBulk) + "," + N(g_arrLines) + "," + N((long long)g_itArrange.size())
+           + "," + N(g_arrSends) + "," + N(g_arrSent) + "," + N(g_arrNotSent) + "," + N(g_arrExact) + "," + N(g_arrOff) + "," + N(g_arrEnded)
+           + "," + N(g_arrSame) + "," + N(g_arrUnsent) + "," + N(g_arrDrainFull) + "," + N(g_arrLandFull);
 }
-/* the drain: one change (a ring entry on a box another game writes) of this game's - journalled, or counted for the bulk line as not */
-void ItArrangeNote(const ItEntry& e, const std::string& sidHint, int road)
+int ItArrangeLiveJ(const ItArrangeJrn& jr, unsigned int now)
 {
-    if (e.kind != kKindBox || e.boxKey[0] == 0) return;
+    return coopinv::ArrangeLive((int)jr.moves.size(), jr.over, jr.pending, jr.unsent, jr.lastAt, now, kItArrangeKeepMs);
+}
+/* the drain: one change (a ring entry) of this game's on a box ANOTHER GAME WRITES - journalled (its index in the journal's moves), or
+   counted for the bulk line as not (-1). Every caller guarantees that box: the one-tick site checks s_box == kBoxHeld (HdOneTickOk's
+   HdEligible already admits only kBoxHeld, never this game's own), and the two lone arms are the drain's v == kBoxHeld arms. */
+int ItArrangeNote(const ItEntry& e, const std::string& sidHint, int road)
+{
+    if (e.kind != kKindBox || e.boxKey[0] == 0) return -1;
     const std::string key(e.boxKey, strnlen(e.boxKey, kBoxKeyCap));
-    ItArrangeBulk& bk = g_itArrangeBulk[key];   /* value-initialised: all zero */
+    ItArrangeBulk& bk = g_itArrangeBulk[key];
     ++bk.ops;
     if (e.op >= 0 && e.op <= 4) ++bk.op[e.op];
     if (road >= 0 && road <= 2) ++bk.road[road];
-    if (e.bagPath.has != 0) { ++bk.inPack; ++g_arrInPack; return; }   /* the box's rows do not list a pack's contents: the answer lays the pack as the writer has it */
+    if (e.bagPath.has != 0) { ++bk.inPack; ++g_arrInPack; return -1; }   /* the box's rows do not list a pack's contents: the answer lays the pack as the writer has it */
     const unsigned int now = ::GetTickCount();
     std::map<std::string, ItArrangeJrn>::iterator j = g_itArrange.find(key);
     if (j == g_itArrange.end())
     {
         if (g_itArrange.size() >= kItArrangeBoxCap)
-        {   /* the oldest journal goes (its answers came long ago, or the box is far away): counted, its box's next answer goes in as it is */
+        {   /* the oldest journal goes (by age from now, wrap-safe): an ended one quietly, a live one counted and said - its box's next answer goes in as it is */
             std::map<std::string, ItArrangeJrn>::iterator old = g_itArrange.begin();
             for (std::map<std::string, ItArrangeJrn>::iterator o = g_itArrange.begin(); o != g_itArrange.end(); ++o)
-                if ((int)(o->second.lastAt - old->second.lastAt) < 0) old = o;
-            ++g_arrEvicted;
-            if (const int sw_qd = QuietLogDecide(&s_rlArrangeJrnLines, "[ITEMS] arrange journal", LogKeyOf(old->first), LogKeyText(old->first)))
+                if ((unsigned int)(now - o->second.lastAt) > (unsigned int)(now - old->second.lastAt)) old = o;
+            if (ItArrangeLiveJ(old->second, now) == 0) ++g_arrExpired;
+            else
             {
-                ++g_arrLines;
-                RateLogOut(sw_qd, "[ITEMS] arrange journal key=" + old->first + " ENDED early - " + N((long long)kItArrangeBoxCap) + " boxes are journalled and"
-                         " this one is the oldest; its next answer is the writer's box as it is (arrangeEvicted=" + N(g_arrEvicted) + ")");
+                ++g_arrEvicted;
+                if (const int sw_qd = QuietLogDecide(&s_rlArrangeJrnLines, "[ITEMS] arrange journal", LogKeyOf(old->first), LogKeyText(old->first)))
+                {
+                    ++g_arrLines;
+                    RateLogOut(sw_qd, "[ITEMS] arrange journal key=" + old->first + " ENDED early - " + N((long long)kItArrangeBoxCap) + " boxes are journalled and"
+                             " this one is the oldest; its next answer is the writer's box as it is (arrangeEvicted=" + N(g_arrEvicted) + ")");
+                }
             }
             g_itArrange.erase(old);
         }
         j = g_itArrange.insert(std::make_pair(key, ItArrangeJrn())).first;
+        j->second.gen = ++g_itArrangeGen;
     }
     ItArrangeJrn& jr = j->second;
-    if (jr.moves.empty() || (unsigned int)(now - jr.lastAt) >= kItArrangeKeepMs) { jr.moves.clear(); jr.over = 0; }   /* an old journal ends: this change starts a new one */
+    if (jr.moves.empty() || (jr.pending == 0 && (unsigned int)(now - jr.lastAt) >= kItArrangeKeepMs))
+    {   /* an old journal (nothing out, its last change past the keep time - over its cap included): this change starts a new one. Not
+           ArrangeLive: a journal noted earlier in THIS drain has nothing pending or unsent until the drain's batch (ItArrangeSendFlush) */
+        jr = ItArrangeJrn();
+        jr.gen = ++g_itArrangeGen;
+    }
+    if (jr.over != 0 || jr.moves.size() >= kItArrangeMovesCap)
+    {   /* over its cap: lastAt is NOT moved - the dead journal ends kItArrangeKeepMs after its last kept change, and the next change starts afresh */
+        jr.over = 1; ++bk.over; ++g_arrOver;
+        return -1;
+    }
     jr.lastAt = now;
-    if (jr.over != 0 || jr.moves.size() >= kItArrangeMovesCap) { jr.over = 1; ++bk.over; ++g_arrOver; return; }
     coopinv::HeldMove hm;
     hm.op = e.op; hm.section.assign(e.section, strnlen(e.section, kSecCap)); hm.x = e.x; hm.y = e.y; hm.qty = e.quantity; hm.qtyBefore = e.qtyBefore;
     hm.sid = (e.fields != 0) ? std::string(e.baseSid, strnlen(e.baseSid, kSidCap)) : sidHint;
     if (hm.sid.empty() && (e.op == coopinv::kOpQty || e.op == coopinv::kOpSplit))
-    {   /* a count change or a split: the stack is still at its cell (InvNetHoldMove's read) */
+    {   /* a count change or a split: the stack is still at its cell (InvNetHoldMove's read; the batch reads it again at its last cell) */
         void* b = ItBoxResolve(key.c_str());
         ::Inventory* inv = (b != 0) ? ItBoxInventory(b) : 0;
         std::vector<coopinv::Slot> live;
@@ -46142,12 +46224,259 @@ void ItArrangeNote(const ItEntry& e, const std::string& sidHint, int road)
             if (at >= 0) hm.sid = live[(size_t)at].sid;
         }
     }
-    if (hm.sid.empty() && e.op != coopinv::kOpCharges) { ++bk.unnamed; ++g_arrUnnamed; }   /* kept (it is counted), but it touches no record */
+    if (hm.sid.empty() && e.op != coopinv::kOpCharges) { ++bk.unnamed; ++g_arrUnnamed; }   /* kept (it is counted); the batch may name it by its pair */
     jr.moves.push_back(hm);
     ++bk.noted; ++g_arrNoted;
+    return (int)jr.moves.size() - 1;
+}
+/* the drain: one change for this drain's batch of its box (none inside a pack: no request form). 1 = listed. */
+int ItArrangeDrainNote(const ItEntry& e, int jrnAt, int oneTick, unsigned int uid)
+{
+    if (e.kind != kKindBox || e.boxKey[0] == 0 || e.bagPath.has != 0) return 0;
+    const std::string key(e.boxKey, strnlen(e.boxKey, kBoxKeyCap));
+    std::vector<ItArrangeDrainOp>& d = g_itArrangeDrain[key];
+    if (d.size() >= kItArrangeDrainCap) { ++g_arrDrainFull; ++g_itArrangeBulk[key].unsent; ++g_arrUnsent; return 0; }   /* said in the bulk line (unsent) */
+    std::map<std::string, ItArrangeJrn>::const_iterator j = g_itArrange.find(key);
+    ItArrangeDrainOp o;
+    std::memcpy(&o.e, &e, sizeof(ItEntry));
+    o.jrnAt = jrnAt; o.gen = (j != g_itArrange.end()) ? j->second.gen : 0u; o.oneTick = oneTick; o.uid = uid;
+    d.push_back(o);
+    return 1;
+}
+/* the drain's one-tick site: a whole item's HOLD + LAND inside the box, held back for the batch - both halves listed, or neither (0:
+   the caller sends it now, as before) */
+int ItArrangeDefer(const ItEntry& rm, int jrm, const ItEntry& add, int jadd, unsigned int uid)
+{
+    const std::string key(rm.boxKey, strnlen(rm.boxKey, kBoxKeyCap));
+    std::map<std::string, std::vector<ItArrangeDrainOp> >::const_iterator d = g_itArrangeDrain.find(key);
+    if (d != g_itArrangeDrain.end() && d->second.size() + 2 > kItArrangeDrainCap) return 0;
+    if (ItArrangeDrainNote(rm, jrm, 1, uid) == 0) return 0;
+    ItArrangeDrainNote(add, jadd, 2, uid);
+    return 1;
+}
+/* the drain's lone arms (inventory-047 LoneChangeRides): a one-tick move of this box is held back for this drain's batch - the lone
+   change rides it as it rode the HOLD / LAND it used to see open */
+int ItArrangeDeferredOn(const char* key)
+{
+    if (key == 0 || key[0] == 0 || g_itArrangeDrain.empty()) return 0;
+    std::map<std::string, std::vector<ItArrangeDrainOp> >::const_iterator d = g_itArrangeDrain.find(std::string(key));
+    if (d == g_itArrangeDrain.end()) return 0;
+    for (size_t i = 0; i < d->second.size(); ++i) if (d->second[i].oneTick == 1) return 1;
+    return 0;
+}
+/* a LAND of an in-box move sent (landId) or not (0): linked to its record for its answer - the journal waits for it (pending); not
+   sent, the journal counts its two halves unsent (kept on this copy for the answers within kItArrangeKeepMs, as before) */
+void ItArrangeLandLink(const std::string& key, const std::string& sid, unsigned int landId)
+{
+    std::map<std::string, ItArrangeJrn>::iterator j = g_itArrange.find(key);
+    ItArrangeBulk& bk = g_itArrangeBulk[key];
+    if (landId != 0 && !sid.empty() && g_itArrangeLand.size() >= kItArrangeLandCap) { ++g_arrLandFull; landId = 0; }   /* said in the bulk line (unsent) */
+    if (landId == 0 || sid.empty())
+    {
+        if (j != g_itArrange.end()) j->second.unsent += 2;
+        bk.unsent += 2; g_arrUnsent += 2;
+        return;
+    }
+    ItArrangeLand l; l.key = key; l.sid = sid;
+    g_itArrangeLand[landId] = l;
+    ++bk.sent; ++g_arrSent;
+    if (j != g_itArrange.end()) ++j->second.pending;
+}
+/* HdNoteConfirm / HdAskTick: a LAND's final answer (refused, or given up: ok 0). One of ours: exact keeps its record's cells (the
+   writer has them); refused or elsewhere, its record leaves the journal (the writer's cell stands). The journal's last answer, with
+   nothing unsent: it ENDS - the writer's box is this layout, and its next answer goes in as it is. */
+void ItArrangeLandAnswered(unsigned int landId, int ok, int landHas, int where)
+{
+    if (g_itArrangeLand.empty()) return;
+    std::map<unsigned int, ItArrangeLand>::iterator l = g_itArrangeLand.find(landId);
+    if (l == g_itArrangeLand.end()) return;
+    const ItArrangeLand lr = l->second;
+    g_itArrangeLand.erase(l);
+    const int kept = coophold::LandKeptExact(ok, landHas, where);
+    if (kept != 0) ++g_arrExact; else ++g_arrOff;
+    std::map<std::string, ItArrangeJrn>::iterator j = g_itArrange.find(lr.key);
+    if (j == g_itArrange.end()) return;   /* its journal ended (expired or evicted): nothing to keep or drop */
+    ItArrangeJrn& jr = j->second;
+    if (jr.pending > 0) --jr.pending;
+    if (kept != 0) ++jr.exact;
+    else
+    {
+        ++jr.off;
+        const int dropped = coopinv::ArrangeDropRecord(&jr.moves, lr.sid);
+        if (const int sw_qd = QuietLogDecide(&s_rlArrangeApplyLines, "[ITEMS] arrange move", LogKeyOf(lr.key), LogKeyText(lr.key)))
+        {
+            ++g_arrLines;
+            const std::string line = "[ITEMS] arrange move key=" + lr.key + " '" + lr.sid + "' (land " + N((long long)landId) + ") "
+                + (ok == 0 ? std::string("REFUSED or given up") : "landed " + HdWhereName(where) + ", not where this game put it")
+                + " - " + N((long long)dropped) + " journalled change(s) of that record dropped: the writer's cell for it stands (the box is re-read)"
+                + " (arrangeOff=" + N(g_arrOff) + ")";
+            if (ok == 0) RateLogErr(sw_qd, line); else RateLogOut(sw_qd, line);
+        }
+    }
+    if (jr.pending > 0) return;
+    if (jr.moves.empty() || (jr.unsent <= 0 && jr.over == 0))
+    {
+        ++g_arrEnded;
+        if (const int sw_qd = QuietLogDecide(&s_rlArrangeJrnLines, "[ITEMS] arrange journal", LogKeyOf(lr.key), LogKeyText(lr.key)))
+        {
+            ++g_arrLines;
+            RateLogOut(sw_qd, "[ITEMS] arrange journal key=" + lr.key + " ANSWERED - the writer answered every move sent (" + N(jr.exact) + " exact, "
+                     + N(jr.off) + " refused or elsewhere); its box carries this layout, the journal ends and its next answer goes in as it is"
+                     " (arrangeEnded=" + N(g_arrEnded) + ")");
+        }
+        g_itArrange.erase(j);
+    }
+}
+/* the request table now: rows free to take (unused or done) and HOLDs open not yet landed (HdAskRoomForHold's count) */
+void HdAskCount(int* avail, int* open)
+{
+    *avail = 0; *open = 0;
+    for (int i = 0; i < kHdAskCap; ++i)
+    {
+        const HdAsk& a = g_hdAsk[i];
+        if (a.used == 0 || a.done != 0) ++*avail;
+        else if (a.kind == 0 && a.landed == 0) ++*open;
+    }
+}
+/* 1 = the object of row i is in the box at the drain's end (its last add / remove from row i on is an add, or it has none) */
+int ItArrangeHereAtEnd(const std::vector<ItArrangeDrainOp>& d, size_t i, size_t* lastAt)
+{
+    *lastAt = i;
+    if (d[i].e.item == 0) return (d[i].e.op == coopinv::kOpRemove) ? 0 : 1;   /* no object to follow: this row alone */
+    for (size_t k = d.size(); k-- > i; )
+    {
+        const ItEntry& e = d[k].e;
+        if (e.item != d[i].e.item || (e.op != coopinv::kOpAdd && e.op != coopinv::kOpRemove)) continue;
+        if (e.op == coopinv::kOpRemove) return 0;
+        *lastAt = k;
+        return 1;
+    }
+    return (d[i].e.op == coopinv::kOpRemove) ? 0 : 1;
+}
+/* the drain's end, before the bulk line: each box's batch (the block comment above, part 1) */
+void ItArrangeSendFlush()
+{
+    if (g_itArrangeDrain.empty()) return;
+    for (std::map<std::string, std::vector<ItArrangeDrainOp> >::iterator it = g_itArrangeDrain.begin(); it != g_itArrangeDrain.end(); ++it)
+    {
+        const std::string& key = it->first;
+        const std::vector<ItArrangeDrainOp>& d = it->second;
+        ItArrangeBulk& bk = g_itArrangeBulk[key];
+        std::map<std::string, ItArrangeJrn>::iterator j = g_itArrange.find(key);
+        ItArrangeJrn* jr = (j != g_itArrange.end()) ? &j->second : 0;
+        std::vector<coopinv::ArrangeOp> ops(d.size());
+        std::vector<coopinv::Slot> live;
+        int liveRead = -1;   /* the box read once, when a record must be named off it */
+        for (size_t i = 0; i < d.size(); ++i)
+        {
+            const ItEntry& e = d[i].e;
+            coopinv::ArrangeOp& o = ops[i];
+            o.op = e.op; o.section.assign(e.section, strnlen(e.section, kSecCap)); o.x = e.x; o.y = e.y; o.qty = e.quantity; o.qtyBefore = e.qtyBefore;
+            o.obj = (unsigned long long)(size_t)e.item;   /* compared only */
+            if (jr != 0 && d[i].gen == jr->gen && d[i].jrnAt >= 0 && (size_t)d[i].jrnAt < jr->moves.size()) o.sid = jr->moves[(size_t)d[i].jrnAt].sid;
+            else if (e.fields != 0) o.sid.assign(e.baseSid, strnlen(e.baseSid, kSidCap));
+            /* a count rise, or a change of an object still here, whose record the drain did not name: the stack at the object's LAST cell
+               in the live box says it (never its pointer: a ring entry's item is compared, never read). A rise's own cell may since hold
+               another item (the stack moved on in this drain), so its last cell is read even when the note named it. */
+            size_t lastAt = i;
+            if ((o.sid.empty() || e.op == coopinv::kOpQty) && ItArrangeHereAtEnd(d, i, &lastAt) != 0)
+            {
+                if (liveRead < 0)
+                {
+                    void* b = ItBoxResolve(key.c_str());
+                    ::Inventory* inv = (b != 0) ? ItBoxInventory(b) : 0;
+                    liveRead = (inv != 0 && InvNetRead(inv, &live) == 1) ? 1 : 0;
+                }
+                const ItEntry& le = d[lastAt].e;
+                const int at = (liveRead == 1) ? coopinv::FindSlot(live, std::string(le.section, strnlen(le.section, kSecCap)), le.x, le.y) : -1;
+                if (at >= 0 && !live[(size_t)at].sid.empty()) o.sid = live[(size_t)at].sid;
+            }
+        }
+        std::vector<coopinv::ArrangeSend> sends;
+        int unsent = 0;
+        coopinv::ArrangeSends(ops, &sends, &unsent);
+        bk.sends += (long long)sends.size(); g_arrSends += (long long)sends.size();
+        int avail = 0, open = 0;
+        HdAskCount(&avail, &open);
+        const int go = sends.empty() ? 0 : coophold::BatchRoomOk(avail, open, (int)sends.size(), kItArrangeSendCap);
+        if (!sends.empty() && go == 0)
+        {   /* NOT SENT: every lone change stays on this copy; a one-tick move goes as it always did (no worse than before the batch) */
+            bk.notSent = 1; bk.avail = avail; bk.open = open; ++g_arrNotSent;
+            unsent = 0;
+            for (size_t i = 0; i < d.size(); ++i)
+            {
+                if (d[i].oneTick == 1 && i + 1 < d.size())
+                {
+                    ItArrangeLandLink(key, ops[i + 1].sid.empty() ? ops[i].sid : ops[i + 1].sid, HdOneTick(d[i].e, d[i + 1].e, d[i].uid));
+                    ++i;
+                }
+                else if (d[i].oneTick == 0 && d[i].e.op != coopinv::kOpCharges) ++unsent;
+            }
+        }
+        else if (!sends.empty())
+        {
+            for (size_t s = 0; s < sends.size(); ++s)
+                if (ops[(size_t)sends[s].from].sid.empty()) ops[(size_t)sends[s].from].sid = sends[s].sid;   /* a gone stack named by its pair */
+            std::vector<unsigned int> holds(sends.size(), 0u);
+            for (size_t s = 0; s < sends.size(); ++s)
+            {   /* every HOLD first: the item at its old cell, whole (the writer lifts whatever count it holds there) */
+                const coopinv::ArrangeSend& sd = sends[s];
+                ItEntry fe; ItClear(&fe);
+                const ItEntry& te = d[(size_t)sd.to].e;
+                if (te.fields != 0 && sd.sid == std::string(te.baseSid, strnlen(te.baseSid, kSidCap))) std::memcpy(&fe, &te, sizeof(ItEntry));
+                else
+                {   /* the record named off the box (a merge's stack): another ADD of it in this drain carries its fields, else its name alone */
+                    for (size_t i = 0; fe.baseSid[0] == 0 && i < d.size(); ++i)
+                        if (d[i].e.fields != 0 && sd.sid == std::string(d[i].e.baseSid, strnlen(d[i].e.baseSid, kSidCap))) std::memcpy(&fe, &d[i].e, sizeof(ItEntry));
+                    if (fe.baseSid[0] == 0 && sd.sid.size() < (size_t)kSidCap) std::memcpy(fe.baseSid, sd.sid.c_str(), sd.sid.size() + 1);
+                }
+                holds[s] = HdSendHold(d[(size_t)sd.from].e, 0, (sd.units > 0) ? sd.units : 1, 1, fe, 0);
+            }
+            for (size_t s = 0; s < sends.size(); ++s)
+            {   /* then every LAND, placements before merges (ArrangeSends' order) */
+                const coopinv::ArrangeSend& sd = sends[s];
+                const unsigned int land = (holds[s] != 0)
+                    ? HdSendLand(holds[s], sd.toSection.c_str(), sd.toX, sd.toY, (sd.units > 0) ? sd.units : 1,
+                                 sd.how == coopinv::kArrSendMerge ? coophold::kHowMerged : coophold::kHowPlaced, 0, std::string())
+                    : 0u;
+                ItArrangeLandLink(key, sd.sid, land);
+            }
+        }
+        if (jr != 0)
+        {   /* the journal's unnamed moves take the names the batch found (a merge's gone stack, a stack named at its last cell) */
+            std::vector<coopinv::HeldMove> mv;
+            for (size_t i = 0; i < d.size(); ++i)
+            {
+                if (d[i].gen != jr->gen || d[i].jrnAt < 0 || (size_t)d[i].jrnAt >= jr->moves.size()) continue;
+                coopinv::HeldMove& hm = jr->moves[(size_t)d[i].jrnAt];
+                if (!ops[i].sid.empty() && hm.sid != ops[i].sid)
+                {
+                    if (hm.sid.empty()) ++bk.named;
+                    hm.sid = ops[i].sid;
+                }
+                mv.push_back(hm);
+            }
+            for (size_t s = 0; s < sends.size(); ++s)
+            {   /* a gone stack drained before its remove rang (count 0): its units are the rise it fed */
+                const ItArrangeDrainOp& f = d[(size_t)sends[s].from];
+                if (sends[s].how == coopinv::kArrSendMerge && f.gen == jr->gen && f.jrnAt >= 0 && (size_t)f.jrnAt < jr->moves.size()
+                    && jr->moves[(size_t)f.jrnAt].qty <= 0)
+                    jr->moves[(size_t)f.jrnAt].qty = sends[s].units;
+            }
+            jr->unsent += unsent;
+            mv.clear();   /* this drain's moves, named and counted: the bulk line's "not a pure rearrangement" is about this drain only */
+            for (size_t i = 0; i < d.size(); ++i)
+                if (d[i].gen == jr->gen && d[i].jrnAt >= 0 && (size_t)d[i].jrnAt < jr->moves.size()) mv.push_back(jr->moves[(size_t)d[i].jrnAt]);
+            bk.off += coopinv::ArrangeUnitsOff(mv);
+        }
+        bk.unsent += unsent; g_arrUnsent += unsent;
+    }
+    g_itArrangeDrain.clear();
 }
 /* the drain's end: ONE line per box whose changes in this drain were a bulk change (two or more) or had one not journalled - its key,
-   the count, the tick, and what became of them. Rate-limited per box like every [ITEMS] box line (s_rlArrangeLines). */
+   the count, the tick, what was sent to the writer and what became of the rest. Rate-limited per box like every [ITEMS] box line
+   (s_rlArrangeLines). An error line only when something that should have gone did not: the batch did not fit, a move of it was not
+   sent, or the journal passed its cap. A change inside a pack is expected (no request form) and is not an error. */
 void ItArrangeBulkFlush()
 {
     if (g_itArrangeBulk.empty()) return;
@@ -46156,58 +46485,70 @@ void ItArrangeBulkFlush()
     {
         const ItArrangeBulk& bk = it->second;
         const long long notNoted = bk.ops - bk.noted;
-        if (bk.ops < 2 && notNoted == 0) continue;
-        if (bk.ops >= 2) ++g_arrBulk;
+        const int fault = (bk.notSent != 0 || bk.sent < bk.sends || bk.over > 0) ? 1 : 0;
+        if (bk.ops <= 2 && notNoted == 0 && bk.unsent == 0 && fault == 0) continue;   /* one drag (its HOLD + LAND lines say it), sent whole */
+        if (bk.ops > 2) ++g_arrBulk;
         if (const int sw_qd = QuietLogDecide(&s_rlArrangeLines, "[ITEMS] arrange box", LogKeyOf(it->first), LogKeyText(it->first)))
         {
             ++g_arrLines;
-            std::vector<coopinv::HeldMove> mv;
             std::map<std::string, ItArrangeJrn>::const_iterator j = g_itArrange.find(it->first);
-            if (j != g_itArrange.end()) mv = j->second.moves;
+            const long long jm = (j != g_itArrange.end()) ? (long long)j->second.moves.size() : 0;
             std::string why;
-            if (bk.inPack > 0) why += " " + N(bk.inPack) + " inside a pack (the writer's pack goes in as it is);";
-            if (bk.over > 0) why += " " + N(bk.over) + " over the journal's cap of " + N((long long)kItArrangeMovesCap) + " (the box's next answer goes in as it is);";
-            if (bk.unnamed > 0) why += " " + N(bk.unnamed) + " journalled with no record named (that record is the holder's);";
-            const int off = coopinv::ArrangeUnitsOff(mv);
+            if (bk.inPack > 0) why += " " + N(bk.inPack) + " inside a pack (no request form; the writer's pack goes in as it is);";
+            if (bk.over > 0) why += " " + N(bk.over) + " over the journal's cap of " + N((long long)kItArrangeMovesCap) + " (not kept on this copy);";
+            if (bk.unnamed > bk.named) why += " " + N(bk.unnamed - bk.named) + " journalled with no record named (that record is the holder's);";
+            if (bk.off > 0) why += " " + N(bk.off) + " record(s) whose units do not sum to zero (not a pure rearrangement: the holder's count of them stands);";
+            const std::string sent = (bk.notSent != 0)
+                ? "BATCH NOT SENT: " + N(bk.sends) + " move(s) do not fit the request table at once (" + N((long long)bk.avail) + " rows free, "
+                  + N((long long)bk.open) + " holds open, at most " + N((long long)kItArrangeSendCap) + " moves) - one-tick moves went one by one ("
+                  + N(bk.sent) + " LAND(s)), the rest stay on this copy only"
+                : N(bk.sent) + " of " + N(bk.sends) + " move(s) SENT to the writer as HOLD + LAND (every HOLD first; the box keeps this layout once"
+                  " the writer answers them exact)";
             const std::string line = "[ITEMS] arrange box '" + it->first + "': " + N(bk.ops) + " change(s) by this game in one drain (tick " + N((long long)now)
                 + ", drain " + N((long long)g_bjDrain) + ") on a box another game writes [op0=" + N(bk.op[0]) + " op1=" + N(bk.op[1]) + " op2=" + N(bk.op[2])
-                + " op3=" + N(bk.op[3]) + "; holdLand=" + N(bk.road[kArrRoadOneTick]) + " ownerLone=" + N(bk.road[kArrRoadOwner]) + " areaLone="
-                + N(bk.road[kArrRoadArea]) + "] - " + N(bk.noted) + " JOURNALLED (an answer within " + N((long long)(kItArrangeKeepMs / 1000u))
-                + " s keeps this game's cells, the holder's counts), " + N(notNoted) + " DROPPED;" + why
-                + (off > 0 ? " " + N((long long)off) + " record(s) whose units do not sum to zero (not a pure rearrangement: the holder's count of them stands);" : std::string())
-                + " journal moves=" + N((long long)mv.size()) + " (arrangeNoted=" + N(g_arrNoted) + ")";
-            if (notNoted > 0) RateLogErr(sw_qd, line); else RateLogOut(sw_qd, line);
+                + " op3=" + N(bk.op[3]) + " op4=" + N(bk.op[4]) + "; holdLand=" + N(bk.road[kArrRoadOneTick]) + " ownerLone=" + N(bk.road[kArrRoadOwner])
+                + " areaLone=" + N(bk.road[kArrRoadArea]) + "] - " + sent + "; " + N(bk.unsent) + " change(s) with no request (kept on this copy for the"
+                " answers within " + N((long long)(kItArrangeKeepMs / 1000u)) + " s); " + N(bk.noted) + " journalled, " + N(notNoted) + " not;" + why
+                + " journal moves=" + N(jm) + " (arrangeNoted=" + N(g_arrNoted) + ", arrangeSent=" + N(g_arrSent) + ")";
+            if (fault != 0) RateLogErr(sw_qd, line); else RateLogOut(sw_qd, line);
         }
     }
     g_itArrangeBulk.clear();
 }
-/* 1 = an ordinary answer for the box is merged over this game's journal (*moves), coopinv::ArrangeApplies; an old journal ends here */
+void ItArrangePlainSay(const std::string& key, const std::string& why);   /* below */
+/* 1 = an ordinary answer for the box is merged over this game's journal (*moves). Another road's answer (a hand-back's, the stored
+   record's apply, a pull, rows owed to the safety net - coopinv::ArrangeApplies) leaves the journal as it is and says nothing; an
+   ended journal is said and ends here. */
 int ItArrangeFor(const std::string& key, std::vector<coopinv::HeldMove>* moves)
 {
     moves->clear();
     std::map<std::string, ItArrangeJrn>::iterator j = g_itArrange.find(key);
     if (j == g_itArrange.end()) return 0;
+    if (coopinv::ArrangeApplies(ItHandbackWaiting(key), g_boxApplyMerge, ItParityPullLive(key), ItHandbackNetOwed(key), 1) == 0) return 0;
+    const ItArrangeJrn& jr = j->second;
     const unsigned int now = ::GetTickCount();
-    if ((unsigned int)(now - j->second.lastAt) >= kItArrangeKeepMs)
-    {   /* its answers came: the writer's box from now on (said, so a layout that changes at a later open is explained) */
-        ++g_arrExpired;
-        if (const int sw_qd = QuietLogDecide(&s_rlArrangeJrnLines, "[ITEMS] arrange journal", LogKeyOf(key), LogKeyText(key)))
-        {
-            ++g_arrLines;
-            RateLogOut(sw_qd, "[ITEMS] arrange journal key=" + key + " ended - " + N((long long)j->second.moves.size()) + " in-box change(s), the last "
-                     + N((long long)((unsigned int)(now - j->second.lastAt) / 1000u)) + " s ago (over " + N((long long)(kItArrangeKeepMs / 1000u))
-                     + " s); this answer is the writer's box as it is (arrangeExpired=" + N(g_arrExpired) + ")");
+    if (ItArrangeLiveJ(jr, now) == 0)
+    {
+        if (jr.over != 0) ItArrangePlainSay(key, "its journal passed the cap of " + N((long long)kItArrangeMovesCap) + " changes");
+        else if (!jr.moves.empty() && jr.unsent > 0)
+        {   /* a change no request carried, its answers come: the writer's box from now on (said, so a layout that changes at a later open is explained) */
+            ++g_arrExpired;
+            if (const int sw_qd = QuietLogDecide(&s_rlArrangeJrnLines, "[ITEMS] arrange journal", LogKeyOf(key), LogKeyText(key)))
+            {
+                ++g_arrLines;
+                RateLogOut(sw_qd, "[ITEMS] arrange journal key=" + key + " ended - " + N((long long)jr.unsent) + " in-box change(s) went to no request, the last "
+                         + N((long long)((unsigned int)(now - jr.lastAt) / 1000u)) + " s ago (over " + N((long long)(kItArrangeKeepMs / 1000u))
+                         + " s); this answer is the writer's box as it is - those changes are undone here (arrangeExpired=" + N(g_arrExpired) + ")");
+            }
         }
         g_itArrange.erase(j);
         return 0;
     }
-    const int live = coopinv::ArrangeLive((int)j->second.moves.size(), j->second.over, j->second.lastAt, now, kItArrangeKeepMs);   /* 0: over its cap */
-    if (coopinv::ArrangeApplies(ItHandbackWaiting(key), g_boxApplyMerge, ItParityPullLive(key), ItHandbackNetOwed(key), live) == 0) return 0;
-    *moves = j->second.moves;
+    *moves = jr.moves;
     return 1;
 }
-void ItArrangeClear() { g_itArrange.clear(); g_itArrangeBulk.clear(); }   /* the world teardown: the journals name the world that is going */
-/* ItParityApply, an ordinary answer merged over the journal: the line that says so, and this game's rows the box refused (an item gone) */
+void ItArrangeClear() { g_itArrange.clear(); g_itArrangeBulk.clear(); g_itArrangeDrain.clear(); g_itArrangeLand.clear(); }   /* the world teardown: they name the world that is going */
+/* ItParityApply, after a merged swap that matched: the line that says so, and this game's rows the box refused (an item gone) */
 void ItArrangeKeptSay(const std::string& key, long long ours, long long holders, const std::vector<int>& holderAt, const std::vector<int>& placed)
 {
     long long oursLost = 0, holderRefused = 0;
@@ -46219,15 +46560,19 @@ void ItArrangeKeptSay(const std::string& key, long long ours, long long holders,
     if (oursLost > 0)
     {
         g_arrLost += oursLost;
-        ErrorLog("[ITEMS] arrange merge LOST key=" + key + " - " + N(oursLost) + " of this game's row(s) were refused by the box although the"
-                 " layout check found room for them; those items are gone from this copy (the writer still has them; arrangeLost=" + N(g_arrLost) + ")");
+        if (const int sw_qd = QuietLogDecide(&s_rlArrangeLostLines, "[ITEMS] arrange merge LOST", LogKeyOf(key), LogKeyText(key)))
+        {
+            ++g_arrLines;
+            RateLogErr(sw_qd, "[ITEMS] arrange merge LOST key=" + key + " - " + N(oursLost) + " of this game's row(s) were refused by the box although the"
+                     " layout check found room for them; those items are gone from this copy (the writer still has them; arrangeLost=" + N(g_arrLost) + ")");
+        }
     }
     if (const int sw_qd = QuietLogDecide(&s_rlArrangeApplyLines, "[ITEMS] arrange kept", LogKeyOf(key), LogKeyText(key)))
     {
         ++g_arrLines;
         RateLogOut(sw_qd, "[ITEMS] arrange kept key=" + key + " - the writer's answer merged over this game's in-box changes: " + N(ours) + " row(s) of"
                  " this game's at their own cells, " + N(holders) + " of the holder's" + (holderRefused > 0 ? " (" + N(holderRefused) + " refused by the box)" : std::string())
-                 + "; every count is the writer's, nothing is sent (arrangeMerged=" + N(g_arrMerged) + ")");
+                 + "; every count is the writer's; this copy's cells stand until the writer answers the moves sent (arrangeMerged=" + N(g_arrMerged) + ")");
     }
 }
 /* ItParityApply: the journal could not be merged (*why) - the answer goes in as it is, as before inventory-048 */
@@ -46238,7 +46583,7 @@ void ItArrangePlainSay(const std::string& key, const std::string& why)
     {
         ++g_arrLines;
         RateLogErr(sw_qd, "[ITEMS] arrange NOT kept key=" + key + " - " + why + "; the writer's answer goes in as it is and this game's in-box"
-                 " changes are undone on this copy (arrangePlain=" + N(g_arrPlain) + ")");
+                 " changes not yet on the writer are undone on this copy (arrangePlain=" + N(g_arrPlain) + ")");
     }
 }
 /* MAIN THREAD: a hand-back answered with contents, with the baseline saved when it asked: this game's box with the answer filling in
@@ -46515,7 +46860,24 @@ void ItParityApply(const cooppar::ParityBox& a)
     int merging = ItHandbackMergeBuild(a, inv, &merged, &mergeHolder, &mergeHolderAt, &keepWhy, (arrange != 0) ? &arrMoves : 0);   /* this game's moves since the ask go on top */
     if (merging == -1) { ItParityDefer(a.key); return; }
     if (merging == -2 && arrange != 0) { ItArrangePlainSay(a.key, keepWhy); merging = 0; }   /* never the hand-back's keep-own: this game does not write the box */
-    if (merging == 0 && arrange != 0) ++g_arrAsIs;   /* the writer already has this game's cells (or no record was touched) */
+    else if (merging == 0 && arrange != 0) ++g_arrAsIs;   /* the writer already has this game's cells (or no record was touched) */
+    if (merging > 0 && arrange != 0)
+    {   /* inventory-048: the merge is the live box as it stands (a pure Arrange: this game's cells, the writer's counts, which are this
+           game's too) - nothing is swapped: no item leaves, no window is rebuilt. The same test as "answer already here", on the merge. */
+        unsigned int ld = 0; long long lc = 0, lu = 0;
+        const int lr = ItParityDigest(inv, &ld, &lc, &lu);
+        if (shopwin::AnswerAlreadyHere(lr, ld, lc, lu, merged.digest, (long long)merged.items.size(), 0, 0, 0) != 0)
+        {
+            ++g_arrAsIs; ++g_arrSame;
+            if (const int sw_qd = QuietLogDecide(&s_rlArrangeApplyLines, "[ITEMS] arrange kept", LogKeyOf(a.key), LogKeyText(a.key)))
+            {
+                ++g_arrLines;
+                RateLogOut(sw_qd, "[ITEMS] arrange kept key=" + a.key + " - the writer's answer merged over this game's in-box changes is the box as it"
+                         " stands: NOT swapped, nothing removed (" + N((long long)merged.items.size()) + " item(s); arrangeSame=" + N(g_arrSame) + ")");
+            }
+            return;
+        }
+    }
     if (merging == -2)
     {   /* nothing is removed: ended as at a timeout; the moves since the baseline go out through the safety net before any pull */
         ItHandbackKeepOwn(a.key, keepWhy);
@@ -46557,14 +46919,9 @@ void ItParityApply(const cooppar::ParityBox& a)
         return;
     }
     ItHandbackApplied(a.key, swapped, (merging > 0 && arrange == 0) ? 1 : 0);   /* inv4 fold 4: the previous writer's contents are in - this game now publishes */
-    if (merging > 0 && arrange != 0)
-    {   /* inventory-048: a mirror's merge - no safety-net baseline, nothing owed, nothing sent: only the writer writes the box */
-        ++g_arrMerged;
-        long long ours = 0;
-        for (size_t k = 0; k < mergeHolderAt.size(); ++k) if (mergeHolderAt[k] < 0) ++ours;
-        ItArrangeKeptSay(a.key, ours, (long long)mergeHolderAt.size() - ours, mergeHolderAt, mergePlaced);
-    }
-    else if (merging > 0)
+    /* inventory-048: an arrange merge is a mirror's - no safety-net baseline, nothing owed, nothing published (only the writer writes the
+       box); it is said once the swap is known to have matched (below) */
+    if (merging > 0 && arrange == 0)
     {   /* the moves laid on top go out through the safety net, before any pull of the box */
         ItHandbackMergeDone(a.key, mergeHolder, mergeHolderAt, mergePlaced);
         ItHandbackOweNet(a.key, "this game's rows were laid on top of the holder's answer");
@@ -46602,6 +46959,13 @@ void ItParityApply(const cooppar::ParityBox& a)
         }
     }
     if (swapped != 0 && g_parityPull.erase(a.key) != 0) { ++g_parityPullApplied; if (merging <= 0) InvNetSnapshotBox(a.key, inv); }   /* a merged swap's baseline is the holder's rows (ItHandbackMergeDone) */   /* P109 R1/R4: the previous holder's contents are in - and the other game holds them too (the inv2a baseline) */
+    if (swapped != 0 && merging > 0 && arrange != 0)
+    {   /* inventory-048: the merged swap matched - now it is said, and counted */
+        ++g_arrMerged;
+        long long ours = 0;
+        for (size_t k = 0; k < mergeHolderAt.size(); ++k) if (mergeHolderAt[k] < 0) ++ours;
+        ItArrangeKeptSay(a.key, ours, (long long)mergeHolderAt.size() - ours, mergeHolderAt, mergePlaced);
+    }
     if (swapped != 0) { ++g_parityReplaced; ItSnapRecvNote(a.key); return; }   /* P94 fold 1 (review F1): only now has this game had the holder's contents */
     ++g_parityApplyMismatch;
     int& tries = g_parityRetryN[a.key];

@@ -196,6 +196,23 @@ inline int HoldRoomOk(int available, int openHolds)
 {
     return (available >= openHolds + 2) ? 1 : 0;
 }
+/* inventory-048 (second pass): A BATCH of n moves inside one box (an Arrange), every HOLD sent before any LAND - room for all n holds,
+   their n lands and one land for every open hold not yet landed (HoldRoomOk n times over, n = 1 is HoldRoomOk), and at most cap of
+   them (the writer's hold table must take them all at once: a hold it refuses busy would leave its LAND ahead of it). 0 = the batch
+   does not go (the caller says so; nothing of it is sent). */
+inline int BatchRoomOk(int available, int openHolds, int n, int cap)
+{
+    if (n <= 0 || n > cap) return 0;
+    return (available >= openHolds + 2 * n) ? 1 : 0;
+}
+/* inventory-048: a LAND of an in-box move, answered - 1 = the writer has it exactly where this game put it (its publication carries
+   that cell); 0 = refused, or landed elsewhere (old / free / kept): this game's cell for that record is not kept. An answer with no
+   'LND1' block is read as exact, as AnswerAction reads it. */
+inline int LandKeptExact(int ok, int landHas, int where)
+{
+    if (ok == 0) return 0;
+    return (landHas == 0 || where == kWhereExact) ? 1 : 0;
+}
 
 /* inventory-047 (host edits in another player's box): THE ASKER'S TIMER ON ONE ROW, each drain. kind 0 HOLD, 1 LAND; landRowOpen: a
    HOLD's LAND row is open (not done); overdue: coopgshow::RowDue said send; silent: re-asks this row made with no answer of any kind
