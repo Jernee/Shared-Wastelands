@@ -643,10 +643,51 @@ struct ArrangeSend
     int how;               /* kArrSendPlace / kArrSendMerge */
     std::string sid;       /* the record */
     std::string toSection; int toX, toY;
-    int units;
-    ArrangeSend() : from(-1), to(-1), how(0), toX(0), toY(0), units(0) {}
+    int units;             /* a placement: the units the WRITER has at the old cell (before any change of this drain); a merge: the rise */
+    int fall;              /* a merge: the count change that drained the gone stack to 0 before its remove rang (covered with it); -1 none */
+    ArrangeSend() : from(-1), to(-1), how(0), toX(0), toY(0), units(0), fall(-1) {}
 };
 inline int ArrangeSameCell(const ArrangeOp& a, const ArrangeOp& b) { return (a.section == b.section && a.x == b.x && a.y == b.y) ? 1 : 0; }
+/* third pass: the units the WRITER holds of object group g at its old cell (origin a) - none of this drain's changes are on the writer
+   yet, so a count change of it before it left (a merge rising onto it, sent as its own merge) is not in them: the first such change's
+   count before, else the remove's count, else the add's (b). */
+inline int ArrangeWriterUnits(const std::vector<ArrangeOp>& ops, const std::vector<int>& grp, int g, int a, int b)
+{
+    for (int i = 0; i < a; ++i)
+        if (grp[(size_t)i] == g && ops[(size_t)i].op == kOpQty && ops[(size_t)i].qtyBefore > 0) return ops[(size_t)i].qtyBefore;
+    if (ops[(size_t)a].qty > 0) return ops[(size_t)a].qty;
+    return (b >= 0) ? ops[(size_t)b].qty : 0;
+}
+/* third pass: the count change of gone object group g (origin a) that drained it to 0 before its remove rang (the engine empties the
+   stack it merges away, then removes it at count 0); -1 none. Only a fall to 0 just before the remove: a fall that leaves units is
+   units out to somewhere else, no request form. */
+inline int ArrangeDrainedBy(const std::vector<ArrangeOp>& ops, const std::vector<int>& grp, int g, int a)
+{
+    if (ops[(size_t)a].qty > 0) return -1;
+    for (int i = a - 1; i >= 0; --i)
+    {
+        if (grp[(size_t)i] != g) continue;
+        if (ops[(size_t)i].op == kOpQty && ops[(size_t)i].qty == 0 && ops[(size_t)i].qtyBefore > 0) return i;
+        if (ops[(size_t)i].op != kOpCharges) return -1;
+    }
+    return -1;
+}
+/* third pass: a merge's gone stack in the JOURNAL, its units counted once. Its remove takes off what left its cell (units, the rise it
+   fed) when it rang at count 0; a fall to 0 that drained it first (fallAt) is folded into that remove - its count change becomes 0 -
+   so the record's units sum as the merge's (before: a remove at 0 read as units unknown, or the fall and the remove both took them
+   off). removeAt / fallAt index moves, -1 none; a remove that has its count is left as it is. */
+inline void ArrangeMergeUnitsOnce(std::vector<HeldMove>* moves, int removeAt, int fallAt, int units)
+{
+    if (removeAt < 0 || (size_t)removeAt >= moves->size() || units <= 0) return;
+    HeldMove& r = (*moves)[(size_t)removeAt];
+    if (r.op != kOpRemove || r.qty > 0) return;
+    r.qty = units;
+    if (fallAt >= 0 && (size_t)fallAt < moves->size())
+    {
+        HeldMove& f = (*moves)[(size_t)fallAt];
+        if (f.op == kOpQty && f.qty == 0 && f.qtyBefore > 0) f.qty = f.qtyBefore;
+    }
+}
 /* every add / remove of object group g is covered (sent, or a move that ends where it began) */
 inline void ArrangeCover(const std::vector<ArrangeOp>& ops, const std::vector<int>& grp, int g, std::vector<int>* covered)
 {
@@ -699,10 +740,12 @@ inline int ArrangeSends(const std::vector<ArrangeOp>& ops, std::vector<ArrangeSe
         ArrangeSend s;
         s.from = a; s.to = b; s.how = kArrSendPlace; s.sid = sid;
         s.toSection = ops[(size_t)b].section; s.toX = ops[(size_t)b].x; s.toY = ops[(size_t)b].y;
-        s.units = (ops[(size_t)b].qty > 0) ? ops[(size_t)b].qty : ops[(size_t)a].qty;
+        s.units = ArrangeWriterUnits(ops, grp, g, a, b);   /* third pass: not the add's count - a rise before it is its own merge */
         places.push_back(s);
     }
-    /* 2. stack merges: a count rise on an object here at the end, fed by a gone object - its exact count first, then a drained one */
+    /* 2. stack merges: a count rise on an object here at the end, fed by a gone object - its exact count first (its remove's, or the
+       count a fall to 0 just before its remove took off it), then one of unknown count (a remove at 0 with no fall seen). A fall that
+       drained it is covered with it: its units are the merge's, counted once (the remove at 0 counts none). */
     for (int pass = 0; pass < 2; ++pass)
         for (int i = 0; i < n; ++i)
         {
@@ -720,12 +763,15 @@ inline int ArrangeSends(const std::vector<ArrangeOp>& ops, std::vector<ArrangeSe
                 if (g == tg || usedG[(size_t)g] != 0 || a < 0 || last[(size_t)g] >= 0) continue;
                 const ArrangeOp& r = ops[(size_t)a];
                 if (!r.sid.empty() && r.sid != sid) continue;
-                if (pass == 0 ? (r.qty != d) : (r.qty > 0)) continue;
+                const int fall = ArrangeDrainedBy(ops, grp, g, a);
+                const int u = (r.qty > 0) ? r.qty : (fall >= 0 ? ops[(size_t)fall].qtyBefore : 0);
+                if (pass == 0 ? (u != d) : (u != 0)) continue;
                 usedG[(size_t)g] = 1;
                 ArrangeCover(ops, grp, g, &covered);
+                if (fall >= 0) covered[(size_t)fall] = 1;
                 covered[(size_t)i] = 1;
                 ArrangeSend s;
-                s.from = a; s.to = i; s.how = kArrSendMerge; s.sid = sid;
+                s.from = a; s.to = i; s.how = kArrSendMerge; s.sid = sid; s.fall = fall;
                 s.toSection = ops[(size_t)at].section; s.toX = ops[(size_t)at].x; s.toY = ops[(size_t)at].y; s.units = d;
                 merges.push_back(s);
                 break;

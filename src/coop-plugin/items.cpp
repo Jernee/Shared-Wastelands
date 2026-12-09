@@ -322,6 +322,7 @@ int InvNetHoldMove(const std::string& key, long seq, const ItemMoveMsg& m, int q
 std::string InvNetHoldSay(int hm);
 std::string ItArrangeReportTok();   /* inventory-048: defined beside ItHandbackMergeBuild (the REPORT line reads it first) */
 void ItArrangeLandAnswered(unsigned int landId, int ok, int landHas, int where);   /* inventory-048: a LAND of an in-box move answered (HdNoteConfirm, HdAskTick) */
+void ItArrangeLandSweep(const char* edge);   /* inventory-048 third pass: LANDs whose rows HdEdge dropped unanswered */
 void InvNetHoldFollow(const ItemMoveMsg& m, int ok);
 /* 1 = the box's stored record is not decided yet at this load, so its moves wait (defined beside the box records below) */
 int BoxApplyHolds(const char* key);
@@ -29929,6 +29930,7 @@ void HdEdge(const char* edge)
         if (keep != 0) HdDone(g_hdAsk[i]); else g_hdAsk[i] = HdAsk();
     }
     g_hdA[kHdARowsDropped] += rows;
+    ItArrangeLandSweep(edge);   /* inventory-048 third pass: an Arrange's LANDs dropped with their rows are answered as given up (the world goes on past a save start) */
     {   /* T-1184 (B): this game's OWN lifted item still on the cursor (its removal went out at the lift) goes back now, so the save
            holds it: on the leave and Exit roads before OwnLeaveSaveBegin starts the record writer's drain; on the host-left and
            'created' saves only at the engine save's start ('save start', store.cpp), after that drain began - the squad record
@@ -31611,7 +31613,8 @@ int ItArrangeNote(const ItEntry& e, const std::string& sidHint, int road);   /* 
 int ItArrangeDrainNote(const ItEntry& e, int jrnAt, int oneTick, unsigned int uid);   /* listed for this drain's batch of its box */
 int ItArrangeDefer(const ItEntry& rm, int jrm, const ItEntry& add, int jadd, unsigned int uid);   /* a one-tick move held back for the batch */
 int ItArrangeDeferredOn(const char* key);
-void ItArrangeLandLink(const std::string& key, const std::string& sid, unsigned int landId);
+void ItArrangeLandLink(const std::string& key, const std::string& sid, unsigned int landId, int countSend);
+int ItArrangePackPair(const ItEntry& rm, const ItEntry& add);   /* a one-tick pair with a half inside a pack: not the box's change */
 void ItArrangeSendFlush();
 void ItArrangeBulkFlush();
 /* MAIN THREAD (the drain): a remove or a count change reads no fields - its record is named from this drain's ADD of the same object
@@ -32274,12 +32277,13 @@ void ItemsTickDrain()
                on the writer when its LAND comes); a split's, or a drop the engine split (the clamp record names this ADD), goes now as
                before. Its LAND is linked to the journal either way: a refusal or a landing elsewhere drops its record from the journal. */
             const ItEntry& hdAdd = g_ring[idx[s_hd[k]]];
+            if (ItArrangePackPair(cur, hdAdd) != 0) { HdOneTick(cur, hdAdd, s_uid[k]); continue; }   /* third pass: a pack half - not journalled, not linked, sent as before */
             const std::string hdSid = (hdAdd.fields != 0) ? std::string(hdAdd.baseSid, strnlen(hdAdd.baseSid, kSidCap))
                                     : (cur.fields != 0 ? std::string(cur.baseSid, strnlen(cur.baseSid, kSidCap)) : std::string());
             const int jRm = ItArrangeNote(cur, hdSid, kArrRoadOneTick);
             const int jAdd = ItArrangeNote(hdAdd, hdSid, kArrRoadOneTick);
             if (cur.op == 1 && (g_sdDrop.ready == 0 || g_sdDrop.placed != hdAdd.item) && ItArrangeDefer(cur, jRm, hdAdd, jAdd, s_uid[k]) != 0) continue;
-            ItArrangeLandLink(std::string(cur.boxKey, strnlen(cur.boxKey, kBoxKeyCap)), hdSid, HdOneTick(cur, hdAdd, s_uid[k]));
+            ItArrangeLandLink(std::string(cur.boxKey, strnlen(cur.boxKey, kBoxKeyCap)), hdSid, HdOneTick(cur, hdAdd, s_uid[k]), 1);   /* sent now: one move, counted as such */
             continue;
         }
         if (s_hd[k] >= 0) { HdOneTick(cur, g_ring[idx[s_hd[k]]], s_uid[k]); continue; }   /* P105 build 2: HOLD + LAND (the ADD's slot is freed at its own turn) */   /* loot2c: a registered research copy never reaches the wire (lootInjectLeak) */
@@ -46134,7 +46138,7 @@ struct ItArrangeBulk
    its journal move (jrnAt into the journal numbered gen; -1 none) and, for a one-tick pair held back, 1 = its REMOVE, 2 = its ADD
    (always the next row) */
 struct ItArrangeDrainOp { ItEntry e; int jrnAt; unsigned int gen; int oneTick; unsigned int uid; };
-struct ItArrangeLand { std::string key, sid; };
+struct ItArrangeLand { std::string key, sid; unsigned int gen; ItArrangeLand() : gen(0) {} };   /* gen: the journal it was sent for (third pass) */
 std::map<std::string, ItArrangeJrn> g_itArrange;
 std::map<std::string, ItArrangeBulk> g_itArrangeBulk;   /* this drain's changes per box, for its one bulk line (ItArrangeBulkFlush) */
 std::map<std::string, std::vector<ItArrangeDrainOp> > g_itArrangeDrain;   /* this drain's changes per box, for the batch (ItArrangeSendFlush) */
@@ -46147,14 +46151,16 @@ long long g_arrNoted = 0, g_arrUnnamed = 0, g_arrInPack = 0, g_arrOver = 0, g_ar
           g_arrAsIs = 0, g_arrPlain = 0, g_arrStood = 0, g_arrLost = 0, g_arrBulk = 0, g_arrLines = 0;
 long long g_arrSends = 0, g_arrSent = 0, g_arrNotSent = 0, g_arrExact = 0, g_arrOff = 0, g_arrEnded = 0, g_arrSame = 0, g_arrUnsent = 0,
           g_arrDrainFull = 0, g_arrLandFull = 0;
+long long g_arrStale = 0, g_arrIdle = 0, g_arrSwept = 0, g_arrPackPair = 0;   /* third pass: another journal's answer / nothing to keep / rows dropped at an edge / a one-tick pair with a pack half */
 std::string ItArrangeReportTok()
 {
     return " itemArrange[noted,unnamed,inPack,over,evicted,expired,merged,asIs,plain,stood,lost,bulk,lines,boxes,sends,sent,notSent,exact,off,ended,"
-           "same,unsent,drainFull,landFull]=" + N(g_arrNoted) + "," + N(g_arrUnnamed)
+           "same,unsent,drainFull,landFull,stale,idle,swept,packPair]=" + N(g_arrNoted) + "," + N(g_arrUnnamed)
            + "," + N(g_arrInPack) + "," + N(g_arrOver) + "," + N(g_arrEvicted) + "," + N(g_arrExpired) + "," + N(g_arrMerged) + "," + N(g_arrAsIs)
            + "," + N(g_arrPlain) + "," + N(g_arrStood) + "," + N(g_arrLost) + "," + N(g_arrBulk) + "," + N(g_arrLines) + "," + N((long long)g_itArrange.size())
            + "," + N(g_arrSends) + "," + N(g_arrSent) + "," + N(g_arrNotSent) + "," + N(g_arrExact) + "," + N(g_arrOff) + "," + N(g_arrEnded)
-           + "," + N(g_arrSame) + "," + N(g_arrUnsent) + "," + N(g_arrDrainFull) + "," + N(g_arrLandFull);
+           + "," + N(g_arrSame) + "," + N(g_arrUnsent) + "," + N(g_arrDrainFull) + "," + N(g_arrLandFull)
+           + "," + N(g_arrStale) + "," + N(g_arrIdle) + "," + N(g_arrSwept) + "," + N(g_arrPackPair);
 }
 int ItArrangeLiveJ(const ItArrangeJrn& jr, unsigned int now)
 {
@@ -46244,14 +46250,40 @@ int ItArrangeDrainNote(const ItEntry& e, int jrnAt, int oneTick, unsigned int ui
     return 1;
 }
 /* the drain's one-tick site: a whole item's HOLD + LAND inside the box, held back for the batch - both halves listed, or neither (0:
-   the caller sends it now, as before) */
+   the caller sends it now, as before). Third pass: every reason a half could not be listed is checked on BOTH halves before either
+   is (a pack half, another box, the drain's cap), so a pair is never half-registered: a lone listed REMOVE would be sent with no
+   LAND, or paired by the not-sent fallback with whatever row came next. */
 int ItArrangeDefer(const ItEntry& rm, int jrm, const ItEntry& add, int jadd, unsigned int uid)
 {
+    if (rm.kind != kKindBox || add.kind != kKindBox || rm.boxKey[0] == 0 || rm.bagPath.has != 0 || add.bagPath.has != 0) return 0;
     const std::string key(rm.boxKey, strnlen(rm.boxKey, kBoxKeyCap));
-    std::map<std::string, std::vector<ItArrangeDrainOp> >::const_iterator d = g_itArrangeDrain.find(key);
+    if (key != std::string(add.boxKey, strnlen(add.boxKey, kBoxKeyCap))) return 0;
+    std::map<std::string, std::vector<ItArrangeDrainOp> >::iterator d = g_itArrangeDrain.find(key);
     if (d != g_itArrangeDrain.end() && d->second.size() + 2 > kItArrangeDrainCap) return 0;
     if (ItArrangeDrainNote(rm, jrm, 1, uid) == 0) return 0;
-    ItArrangeDrainNote(add, jadd, 2, uid);
+    if (ItArrangeDrainNote(add, jadd, 2, uid) == 0)
+    {   /* cannot happen after the checks above; never leave the REMOVE listed alone */
+        d = g_itArrangeDrain.find(key);
+        if (d != g_itArrangeDrain.end() && !d->second.empty()) d->second.pop_back();
+        return 0;
+    }
+    return 1;
+}
+/* the drain's one-tick site, third pass: a HOLD + LAND with a half inside a pack is not this box's change - neither half is journalled
+   or listed (the box's rows do not list a pack's contents, and the request has no pack form for the land side), and its LAND is not
+   linked to the box's journal. Both halves counted in the bulk line as inside a pack. 1 = such a pair (the caller sends it as before). */
+int ItArrangePackPair(const ItEntry& rm, const ItEntry& add)
+{
+    if (rm.bagPath.has == 0 && add.bagPath.has == 0) return 0;
+    const ItEntry* h[2] = { &rm, &add };
+    for (int i = 0; i < 2; ++i)
+    {
+        if (h[i]->kind != kKindBox || h[i]->boxKey[0] == 0) continue;
+        ItArrangeBulk& bk = g_itArrangeBulk[std::string(h[i]->boxKey, strnlen(h[i]->boxKey, kBoxKeyCap))];
+        ++bk.ops; ++bk.road[kArrRoadOneTick]; ++bk.inPack; ++g_arrInPack;
+        if (h[i]->op >= 0 && h[i]->op <= 4) ++bk.op[h[i]->op];
+    }
+    ++g_arrPackPair;
     return 1;
 }
 /* the drain's lone arms (inventory-047 LoneChangeRides): a one-tick move of this box is held back for this drain's batch - the lone
@@ -46259,17 +46291,21 @@ int ItArrangeDefer(const ItEntry& rm, int jrm, const ItEntry& add, int jadd, uns
 int ItArrangeDeferredOn(const char* key)
 {
     if (key == 0 || key[0] == 0 || g_itArrangeDrain.empty()) return 0;
-    std::map<std::string, std::vector<ItArrangeDrainOp> >::const_iterator d = g_itArrangeDrain.find(std::string(key));
+    std::map<std::string, std::vector<ItArrangeDrainOp> >::const_iterator d = g_itArrangeDrain.find(std::string(key, strnlen(key, kBoxKeyCap)));
     if (d == g_itArrangeDrain.end()) return 0;
     for (size_t i = 0; i < d->second.size(); ++i) if (d->second[i].oneTick == 1) return 1;
     return 0;
 }
 /* a LAND of an in-box move sent (landId) or not (0): linked to its record for its answer - the journal waits for it (pending); not
-   sent, the journal counts its two halves unsent (kept on this copy for the answers within kItArrangeKeepMs, as before) */
-void ItArrangeLandLink(const std::string& key, const std::string& sid, unsigned int landId)
+   sent, the journal counts its two halves unsent (kept on this copy for the answers within kItArrangeKeepMs, as before). The link
+   carries the journal's gen: an answer for a journal that has since ended is never counted on a newer one of the same box.
+   countSend 1: a move no batch counted (the one-tick site sending it now) - counted in the bulk line's moves as well as its LANDs,
+   so "n of m move(s) SENT" never reads more sent than moves. */
+void ItArrangeLandLink(const std::string& key, const std::string& sid, unsigned int landId, int countSend)
 {
     std::map<std::string, ItArrangeJrn>::iterator j = g_itArrange.find(key);
     ItArrangeBulk& bk = g_itArrangeBulk[key];
+    if (countSend != 0) { ++bk.sends; ++g_arrSends; }
     if (landId != 0 && !sid.empty() && g_itArrangeLand.size() >= kItArrangeLandCap) { ++g_arrLandFull; landId = 0; }   /* said in the bulk line (unsent) */
     if (landId == 0 || sid.empty())
     {
@@ -46277,7 +46313,7 @@ void ItArrangeLandLink(const std::string& key, const std::string& sid, unsigned 
         bk.unsent += 2; g_arrUnsent += 2;
         return;
     }
-    ItArrangeLand l; l.key = key; l.sid = sid;
+    ItArrangeLand l; l.key = key; l.sid = sid; l.gen = (j != g_itArrange.end()) ? j->second.gen : 0u;
     g_itArrangeLand[landId] = l;
     ++bk.sent; ++g_arrSent;
     if (j != g_itArrange.end()) ++j->second.pending;
@@ -46296,6 +46332,12 @@ void ItArrangeLandAnswered(unsigned int landId, int ok, int landHas, int where)
     if (kept != 0) ++g_arrExact; else ++g_arrOff;
     std::map<std::string, ItArrangeJrn>::iterator j = g_itArrange.find(lr.key);
     if (j == g_itArrange.end()) return;   /* its journal ended (expired or evicted): nothing to keep or drop */
+    if (lr.gen == 0 || j->second.gen != lr.gen)
+    {   /* third pass: sent for a journal of this box that has since ended - this one never waited for it (its pending, its records are
+           its own). Counted only (arrangeStale). */
+        ++g_arrStale;
+        return;
+    }
     ItArrangeJrn& jr = j->second;
     if (jr.pending > 0) --jr.pending;
     if (kept != 0) ++jr.exact;
@@ -46327,6 +46369,33 @@ void ItArrangeLandAnswered(unsigned int landId, int ok, int landHas, int where)
         g_itArrange.erase(j);
     }
 }
+/* HdEdge (a save start, a load, the leave / exit / session end): the asker's rows are dropped with no answer, so a linked LAND would
+   never reach ItArrangeLandAnswered - its journal's pending would never fall and the journal would stand for every answer for good
+   (past a save start the world goes on). Every linked LAND whose row is no longer open is answered here as given up: its record
+   leaves the journal and the box is the writer's (HdEdge does not re-ask; the next ask or publication brings it). A peer that goes
+   away needs nothing here: its rows stay open and the LAND timer gives each up after coophold::kSilentAskCap silent re-asks
+   (HdAskTick -> ItArrangeLandAnswered). The world's teardown clears every arrange table (ItArrangeClear). */
+void ItArrangeLandSweep(const char* edge)
+{
+    if (g_itArrangeLand.empty()) return;
+    std::vector<unsigned int> gone;
+    for (std::map<unsigned int, ItArrangeLand>::const_iterator l = g_itArrangeLand.begin(); l != g_itArrangeLand.end(); ++l)
+    {
+        const int i = HdAskFind(l->first);
+        if (i < 0 || g_hdAsk[i].done != 0 || g_hdAsk[i].kind != 1) gone.push_back(l->first);
+    }
+    if (gone.empty()) return;
+    for (size_t k = 0; k < gone.size(); ++k) ItArrangeLandAnswered(gone[k], 0, 0, 0);
+    g_arrSwept += (long long)gone.size();
+    const std::string ek = std::string("edge:") + (edge != 0 ? edge : "?");
+    if (const int sw_qd = QuietLogDecide(&s_rlArrangeJrnLines, "[ITEMS] arrange lands", LogKeyOf(ek), LogKeyText(ek)))
+    {
+        ++g_arrLines;
+        RateLogOut(sw_qd, "[ITEMS] arrange lands SWEPT at " + std::string(edge != 0 ? edge : "?") + ": " + N((long long)gone.size()) + " LAND(s) of in-box"
+                 " moves lost their rows unanswered - answered as given up (their records leave the journal; " + N((long long)g_itArrange.size())
+                 + " journal(s) left; arrangeSwept=" + N(g_arrSwept) + ")");
+    }
+}
 /* the request table now: rows free to take (unused or done) and HOLDs open not yet landed (HdAskRoomForHold's count) */
 void HdAskCount(int* avail, int* open)
 {
@@ -46338,12 +46407,14 @@ void HdAskCount(int* avail, int* open)
         else if (a.kind == 0 && a.landed == 0) ++*open;
     }
 }
-/* 1 = the object of row i is in the box at the drain's end (its last add / remove from row i on is an add, or it has none) */
+/* 1 = the object of row i is in the box at the drain's end (its last add / remove in the WHOLE drain is an add, or it has none - as
+   ArrangeSends groups it; third pass: before, only rows from i on were seen, so a count change after the object's last add read
+   its own cell, not the add's) */
 int ItArrangeHereAtEnd(const std::vector<ItArrangeDrainOp>& d, size_t i, size_t* lastAt)
 {
     *lastAt = i;
     if (d[i].e.item == 0) return (d[i].e.op == coopinv::kOpRemove) ? 0 : 1;   /* no object to follow: this row alone */
-    for (size_t k = d.size(); k-- > i; )
+    for (size_t k = d.size(); k-- > 0; )
     {
         const ItEntry& e = d[k].e;
         if (e.item != d[i].e.item || (e.op != coopinv::kOpAdd && e.op != coopinv::kOpRemove)) continue;
@@ -46405,9 +46476,9 @@ void ItArrangeSendFlush()
             unsent = 0;
             for (size_t i = 0; i < d.size(); ++i)
             {
-                if (d[i].oneTick == 1 && i + 1 < d.size())
+                if (d[i].oneTick == 1 && i + 1 < d.size() && d[i + 1].oneTick == 2)   /* ItArrangeDefer lists both halves or neither */
                 {
-                    ItArrangeLandLink(key, ops[i + 1].sid.empty() ? ops[i].sid : ops[i + 1].sid, HdOneTick(d[i].e, d[i + 1].e, d[i].uid));
+                    ItArrangeLandLink(key, ops[i + 1].sid.empty() ? ops[i].sid : ops[i + 1].sid, HdOneTick(d[i].e, d[i + 1].e, d[i].uid), 0);
                     ++i;
                 }
                 else if (d[i].oneTick == 0 && d[i].e.op != coopinv::kOpCharges) ++unsent;
@@ -46416,7 +46487,11 @@ void ItArrangeSendFlush()
         else if (!sends.empty())
         {
             for (size_t s = 0; s < sends.size(); ++s)
+            {
                 if (ops[(size_t)sends[s].from].sid.empty()) ops[(size_t)sends[s].from].sid = sends[s].sid;   /* a gone stack named by its pair */
+                if (sends[s].fall >= 0) ops[(size_t)sends[s].fall].sid = sends[s].sid;   /* third pass: the fall that drained it is that object's too
+                                                                                            (its note read the cell after the stack left it) */
+            }
             std::vector<unsigned int> holds(sends.size(), 0u);
             for (size_t s = 0; s < sends.size(); ++s)
             {   /* every HOLD first: the item at its old cell, whole (the writer lifts whatever count it holds there) */
@@ -46439,12 +46514,11 @@ void ItArrangeSendFlush()
                     ? HdSendLand(holds[s], sd.toSection.c_str(), sd.toX, sd.toY, (sd.units > 0) ? sd.units : 1,
                                  sd.how == coopinv::kArrSendMerge ? coophold::kHowMerged : coophold::kHowPlaced, 0, std::string())
                     : 0u;
-                ItArrangeLandLink(key, sd.sid, land);
+                ItArrangeLandLink(key, sd.sid, land, 0);   /* counted in sends above */
             }
         }
         if (jr != 0)
         {   /* the journal's unnamed moves take the names the batch found (a merge's gone stack, a stack named at its last cell) */
-            std::vector<coopinv::HeldMove> mv;
             for (size_t i = 0; i < d.size(); ++i)
             {
                 if (d[i].gen != jr->gen || d[i].jrnAt < 0 || (size_t)d[i].jrnAt >= jr->moves.size()) continue;
@@ -46454,20 +46528,37 @@ void ItArrangeSendFlush()
                     if (hm.sid.empty()) ++bk.named;
                     hm.sid = ops[i].sid;
                 }
-                mv.push_back(hm);
             }
             for (size_t s = 0; s < sends.size(); ++s)
-            {   /* a gone stack drained before its remove rang (count 0): its units are the rise it fed */
+            {   /* a gone stack removed at count 0: its units are the rise it fed - and a fall to 0 that drained it first is folded into that
+                   remove (third pass: counted once, coopinv::ArrangeMergeUnitsOnce) */
+                if (sends[s].how != coopinv::kArrSendMerge) continue;
                 const ItArrangeDrainOp& f = d[(size_t)sends[s].from];
-                if (sends[s].how == coopinv::kArrSendMerge && f.gen == jr->gen && f.jrnAt >= 0 && (size_t)f.jrnAt < jr->moves.size()
-                    && jr->moves[(size_t)f.jrnAt].qty <= 0)
-                    jr->moves[(size_t)f.jrnAt].qty = sends[s].units;
+                if (f.gen != jr->gen || f.jrnAt < 0) continue;
+                int fallAt = -1;
+                if (sends[s].fall >= 0 && d[(size_t)sends[s].fall].gen == jr->gen) fallAt = d[(size_t)sends[s].fall].jrnAt;
+                coopinv::ArrangeMergeUnitsOnce(&jr->moves, f.jrnAt, fallAt, sends[s].units);
             }
             jr->unsent += unsent;
-            mv.clear();   /* this drain's moves, named and counted: the bulk line's "not a pure rearrangement" is about this drain only */
+            std::vector<coopinv::HeldMove> mv;   /* this drain's moves, named and counted: the bulk line's "not a pure rearrangement" is about this drain only */
             for (size_t i = 0; i < d.size(); ++i)
                 if (d[i].gen == jr->gen && d[i].jrnAt >= 0 && (size_t)d[i].jrnAt < jr->moves.size()) mv.push_back(jr->moves[(size_t)d[i].jrnAt]);
             bk.off += coopinv::ArrangeUnitsOff(mv);
+            if (sends.empty() && jr->pending == 0 && jr->unsent <= 0 && jr->over == 0)
+            {   /* third pass (an Arrange repeated on a box already arranged): nothing to send, nothing unsent, nothing out - the writer already
+                   has every cell of it. The journal ends now; kept, it never went live again but every later note refreshed its lastAt and
+                   added to it, up to its cap. */
+                ++g_arrIdle;
+                if (const int sw_qd = QuietLogDecide(&s_rlArrangeJrnLines, "[ITEMS] arrange journal", LogKeyOf(key), LogKeyText(key)))
+                {
+                    ++g_arrLines;
+                    RateLogOut(sw_qd, "[ITEMS] arrange journal key=" + key + " IDLE - this drain's " + N((long long)d.size()) + " in-box change(s) moved"
+                             " nothing off the writer's cells and nothing is out; the journal (" + N((long long)jr->moves.size()) + " move(s)) ends here"
+                             " (arrangeIdle=" + N(g_arrIdle) + ")");
+                }
+                g_itArrange.erase(j);
+                jr = 0;
+            }
         }
         bk.unsent += unsent; g_arrUnsent += unsent;
     }

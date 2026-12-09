@@ -2630,6 +2630,52 @@ void t_inv048_arrange_send()
         ops.push_back(InvArrOp(coopinv::kOpRemove, 4, "", 5, 0, 22));
         if (coopinv::ArrangeSends(ops, &out, &unsent) != 0 || unsent != 5) Fail("sends: no merge onto a stack that is gone at the end");
     }
+    {   /* 4b (third pass). Qty -> Remove -> Add: the merge rose the stack BEFORE it moved. The writer still holds the count before the
+           rise at the old cell, so the placement carries that (x3), the merge its rise (x2): the batch moves 5, what exists - not 5 + 2 */
+        ops.clear();
+        ops.push_back(InvArrOp(coopinv::kOpRemove, 1, "", 2, 0, 21));
+        ops.push_back(InvArrOp(coopinv::kOpQty, 0, "Dried Meat", 5, 3, 22));
+        ops.push_back(InvArrOp(coopinv::kOpRemove, 0, "", 5, 0, 22));
+        ops.push_back(InvArrOp(coopinv::kOpAdd, 4, "Dried Meat", 5, 0, 22));
+        if (coopinv::ArrangeSends(ops, &out, &unsent) != 2 || unsent != 0) Fail("sends (Qty -> Remove -> Add): two moves, nothing unsent");
+        if (out[0].how != coopinv::kArrSendPlace || out[0].from != 2 || out[0].toX != 4 || out[0].units != 3)
+            Fail("sends (Qty -> Remove -> Add): the stack placed with the writer's count x3, not the risen x5");
+        if (out[1].how != coopinv::kArrSendMerge || out[1].from != 0 || out[1].toX != 4 || out[1].units != 2)
+            Fail("sends (Qty -> Remove -> Add): the gone stack merged x2 onto the stack's new cell");
+        if (out[0].units + out[1].units != 5) Fail("sends (Qty -> Remove -> Add): the batch moves the units that exist");
+        /* no rise before it: the placement is the remove's count, as before */
+        ops.erase(ops.begin() + 1);
+        if (coopinv::ArrangeSends(ops, &out, &unsent) != 1 || out[0].units != 5 || unsent != 1) Fail("sends: a placement with no rise first carries its remove's count");
+    }
+    {   /* 3b (third pass). A drained merge whose fall rang: the engine emptied the gone stack (op 2, 2 -> 0) before its remove rang at 0.
+           The fall is covered with the merge (nothing unsent: the journal can end), and the units are counted once */
+        ops.clear();
+        ops.push_back(InvArrOp(coopinv::kOpQty, 1, "", 0, 2, 21));
+        ops.push_back(InvArrOp(coopinv::kOpRemove, 1, "", 0, 0, 21));
+        ops.push_back(InvArrOp(coopinv::kOpQty, 0, "Dried Meat", 5, 3, 22));
+        if (coopinv::ArrangeSends(ops, &out, &unsent) != 1 || unsent != 0) Fail("sends (drained merge, fall rang): one merge, the fall covered - nothing unsent");
+        if (out[0].how != coopinv::kArrSendMerge || out[0].from != 1 || out[0].fall != 0 || out[0].units != 2 || out[0].toX != 0)
+            Fail("sends (drained merge, fall rang): the remove's cell merged x2, the fall named");
+        /* the journal of it: fall, remove at 0, rise - the record's units sum to zero once folded (not off, not -2) */
+        std::vector<coopinv::HeldMove> jm(3);
+        jm[0].op = coopinv::kOpQty; jm[0].sid = "Dried Meat"; jm[0].qty = 0; jm[0].qtyBefore = 2;
+        jm[1].op = coopinv::kOpRemove; jm[1].sid = "Dried Meat"; jm[1].qty = 0;
+        jm[2].op = coopinv::kOpQty; jm[2].sid = "Dried Meat"; jm[2].qty = 5; jm[2].qtyBefore = 3;
+        if (coopinv::ArrangeUnitsOff(jm) != 1) Fail("units: a remove at 0 reads as units unknown before the fold");
+        coopinv::ArrangeMergeUnitsOnce(&jm, 1, 0, out[0].units);
+        if (coopinv::ArrangeUnitsOff(jm) != 0 || jm[1].qty != 2 || jm[0].qty != 2) Fail("units: the drained merge counted once - the fall folded into its remove");
+        /* no fall seen: the remove takes the rise (as the second pass did) */
+        std::vector<coopinv::HeldMove> jn(jm.begin() + 1, jm.end());
+        jn[0].qty = 0;
+        coopinv::ArrangeMergeUnitsOnce(&jn, 0, -1, 2);
+        if (coopinv::ArrangeUnitsOff(jn) != 0 || jn[0].qty != 2) Fail("units: a remove at 0 with no fall takes the rise");
+        /* a fall that drained ANOTHER count than the rise is no pure merge: not sent, all three unsent */
+        ops[0].qtyBefore = 3;
+        if (coopinv::ArrangeSends(ops, &out, &unsent) != 0 || unsent != 3) Fail("sends: a drained count that is not the rise is no merge");
+        /* a fall that left units (2 -> 1) is not the drain-to-0 of a merge: the remove's own count 1 is matched, the fall stays unsent */
+        ops[0].qtyBefore = 2; ops[0].qty = 1; ops[1].qty = 1; ops[2].qty = 4;
+        if (coopinv::ArrangeSends(ops, &out, &unsent) != 1 || out[0].fall != -1 || unsent != 1) Fail("sends: a fall that leaves units is not covered by the merge");
+    }
     {   /* 5. a re-add of ANOTHER object: a gone one and a new one, same record (or the gone one unnamed), same count */
         ops.clear();
         ops.push_back(InvArrOp(coopinv::kOpRemove, 0, "", 5, 0, 31));
