@@ -228,6 +228,7 @@ static swlogbudget::Gate s_rlHandbackEndLines;   /* [BOXOWN] ownerArrive ENDED k
 static swlogbudget::Gate s_rlHandbackKeptLines;   /* [BOXOWN] handback KEPT OWN */
 static swlogbudget::Gate s_rlHandbackLines;   /* [BOXOWN] handback key */
 static swlogbudget::Gate s_rlHandbackMergeLines;   /* [BOXOWN] handback merge WAITS */
+static swlogbudget::Gate s_rlArrangeLines;   /* [ITEMS] arrange box (inventory-048: the drain's bulk line per box) */
 static swlogbudget::Gate s_rlArrangeApplyLines;   /* [ITEMS] arrange kept / NOT kept / swap STOOD / merge WAITS (inventory-048) */
 static swlogbudget::Gate s_rlArrangeJrnLines;   /* [ITEMS] arrange journal (inventory-048: a journal ended or evicted) */
 static swlogbudget::Gate s_rlHandbackNetOwedFull;   /* [BOXOWN] handback rows owed */
@@ -31599,6 +31600,7 @@ void BoxJrnLedPick(const ItEntry& re, int slot);   /* below */
    ItHandbackMergeBuild) - road: kArrRoadOneTick a HOLD + LAND inside the box, kArrRoadOwner / kArrRoadArea a lone change */
 const int kArrRoadOneTick = 0, kArrRoadOwner = 1, kArrRoadArea = 2;
 void ItArrangeNote(const ItEntry& e, const std::string& sidHint, int road);
+void ItArrangeBulkFlush();
 /* MAIN THREAD (the drain): a remove or a count change reads no fields - its record is named from this drain's ADD of the same object
    (an Arrange's re-add, a take's ADD), as the held arm below names it; pointer compares only, "" when nothing names it */
 std::string ItDrainSidHint(const ItEntry& cur, const int* idx, int n, int k)
@@ -32711,6 +32713,7 @@ void ItemsTickDrain()
     ItOwnSplitFlush();  /* units lifted off our own stack: its new count, after every move this drain sent */
     ItChargeRelease();  /* T-164 B4-1: charges no pending claimed - logged pending=none */
     SdLapse();   /* T-1417 (D1): a split no drop road took */
+    ItArrangeBulkFlush();   /* inventory-048: one line per box this drain changed in bulk (journalled or not) */
 }
 
 // MAIN THREAD, from the store's world-teardown broadcast. Every ring slot names a character in the world being
@@ -46075,27 +46078,32 @@ struct ItArrangeJrn
 {
     std::vector<coopinv::HeldMove> moves;
     unsigned int lastAt;
-    int over;   /* 1 = past kItArrangeMovesCap: no answer is merged over it (counted arrangeOver) */
+    int over;   /* 1 = past kItArrangeMovesCap: no answer is merged over it (said in the drain's bulk line) */
     ItArrangeJrn() : lastAt(0), over(0) {}
 };
+struct ItArrangeBulk { long long ops, noted, unnamed, inPack, over, op[5], road[3]; };
 std::map<std::string, ItArrangeJrn> g_itArrange;
+std::map<std::string, ItArrangeBulk> g_itArrangeBulk;   /* this drain's changes per box, for its one bulk line (ItArrangeBulkFlush) */
 const size_t kItArrangeBoxCap = 32, kItArrangeMovesCap = 256;
 const unsigned int kItArrangeKeepMs = 30000;
 long long g_arrNoted = 0, g_arrUnnamed = 0, g_arrInPack = 0, g_arrOver = 0, g_arrEvicted = 0, g_arrExpired = 0, g_arrMerged = 0,
-          g_arrAsIs = 0, g_arrPlain = 0, g_arrStood = 0, g_arrLost = 0, g_arrLines = 0;
+          g_arrAsIs = 0, g_arrPlain = 0, g_arrStood = 0, g_arrLost = 0, g_arrBulk = 0, g_arrLines = 0;
 std::string ItArrangeReportTok()
 {
-    return " itemArrange[noted,unnamed,inPack,over,evicted,expired,merged,asIs,plain,stood,lost,lines,boxes]=" + N(g_arrNoted) + "," + N(g_arrUnnamed)
+    return " itemArrange[noted,unnamed,inPack,over,evicted,expired,merged,asIs,plain,stood,lost,bulk,lines,boxes]=" + N(g_arrNoted) + "," + N(g_arrUnnamed)
            + "," + N(g_arrInPack) + "," + N(g_arrOver) + "," + N(g_arrEvicted) + "," + N(g_arrExpired) + "," + N(g_arrMerged) + "," + N(g_arrAsIs)
-           + "," + N(g_arrPlain) + "," + N(g_arrStood) + "," + N(g_arrLost) + "," + N(g_arrLines) + "," + N((long long)g_itArrange.size());
+           + "," + N(g_arrPlain) + "," + N(g_arrStood) + "," + N(g_arrLost) + "," + N(g_arrBulk) + "," + N(g_arrLines) + "," + N((long long)g_itArrange.size());
 }
-/* the drain: one change (a ring entry on a box another game writes) of this game's - journalled, or counted as not */
+/* the drain: one change (a ring entry on a box another game writes) of this game's - journalled, or counted for the bulk line as not */
 void ItArrangeNote(const ItEntry& e, const std::string& sidHint, int road)
 {
     if (e.kind != kKindBox || e.boxKey[0] == 0) return;
     const std::string key(e.boxKey, strnlen(e.boxKey, kBoxKeyCap));
-    (void)road;
-    if (e.bagPath.has != 0) { ++g_arrInPack; return; }   /* the box's rows do not list a pack's contents: the answer lays the pack as the writer has it */
+    ItArrangeBulk& bk = g_itArrangeBulk[key];   /* value-initialised: all zero */
+    ++bk.ops;
+    if (e.op >= 0 && e.op <= 4) ++bk.op[e.op];
+    if (road >= 0 && road <= 2) ++bk.road[road];
+    if (e.bagPath.has != 0) { ++bk.inPack; ++g_arrInPack; return; }   /* the box's rows do not list a pack's contents: the answer lays the pack as the writer has it */
     const unsigned int now = ::GetTickCount();
     std::map<std::string, ItArrangeJrn>::iterator j = g_itArrange.find(key);
     if (j == g_itArrange.end())
@@ -46119,7 +46127,7 @@ void ItArrangeNote(const ItEntry& e, const std::string& sidHint, int road)
     ItArrangeJrn& jr = j->second;
     if (jr.moves.empty() || (unsigned int)(now - jr.lastAt) >= kItArrangeKeepMs) { jr.moves.clear(); jr.over = 0; }   /* an old journal ends: this change starts a new one */
     jr.lastAt = now;
-    if (jr.over != 0 || jr.moves.size() >= kItArrangeMovesCap) { jr.over = 1; ++g_arrOver; return; }
+    if (jr.over != 0 || jr.moves.size() >= kItArrangeMovesCap) { jr.over = 1; ++bk.over; ++g_arrOver; return; }
     coopinv::HeldMove hm;
     hm.op = e.op; hm.section.assign(e.section, strnlen(e.section, kSecCap)); hm.x = e.x; hm.y = e.y; hm.qty = e.quantity; hm.qtyBefore = e.qtyBefore;
     hm.sid = (e.fields != 0) ? std::string(e.baseSid, strnlen(e.baseSid, kSidCap)) : sidHint;
@@ -46134,9 +46142,44 @@ void ItArrangeNote(const ItEntry& e, const std::string& sidHint, int road)
             if (at >= 0) hm.sid = live[(size_t)at].sid;
         }
     }
-    if (hm.sid.empty() && e.op != coopinv::kOpCharges) { ++g_arrUnnamed; }   /* kept (it is counted), but it touches no record */
+    if (hm.sid.empty() && e.op != coopinv::kOpCharges) { ++bk.unnamed; ++g_arrUnnamed; }   /* kept (it is counted), but it touches no record */
     jr.moves.push_back(hm);
-    ++g_arrNoted;
+    ++bk.noted; ++g_arrNoted;
+}
+/* the drain's end: ONE line per box whose changes in this drain were a bulk change (two or more) or had one not journalled - its key,
+   the count, the tick, and what became of them. Rate-limited per box like every [ITEMS] box line (s_rlArrangeLines). */
+void ItArrangeBulkFlush()
+{
+    if (g_itArrangeBulk.empty()) return;
+    const unsigned int now = ::GetTickCount();
+    for (std::map<std::string, ItArrangeBulk>::const_iterator it = g_itArrangeBulk.begin(); it != g_itArrangeBulk.end(); ++it)
+    {
+        const ItArrangeBulk& bk = it->second;
+        const long long notNoted = bk.ops - bk.noted;
+        if (bk.ops < 2 && notNoted == 0) continue;
+        if (bk.ops >= 2) ++g_arrBulk;
+        if (const int sw_qd = QuietLogDecide(&s_rlArrangeLines, "[ITEMS] arrange box", LogKeyOf(it->first), LogKeyText(it->first)))
+        {
+            ++g_arrLines;
+            std::vector<coopinv::HeldMove> mv;
+            std::map<std::string, ItArrangeJrn>::const_iterator j = g_itArrange.find(it->first);
+            if (j != g_itArrange.end()) mv = j->second.moves;
+            std::string why;
+            if (bk.inPack > 0) why += " " + N(bk.inPack) + " inside a pack (the writer's pack goes in as it is);";
+            if (bk.over > 0) why += " " + N(bk.over) + " over the journal's cap of " + N((long long)kItArrangeMovesCap) + " (the box's next answer goes in as it is);";
+            if (bk.unnamed > 0) why += " " + N(bk.unnamed) + " journalled with no record named (that record is the holder's);";
+            const int off = coopinv::ArrangeUnitsOff(mv);
+            const std::string line = "[ITEMS] arrange box '" + it->first + "': " + N(bk.ops) + " change(s) by this game in one drain (tick " + N((long long)now)
+                + ", drain " + N((long long)g_bjDrain) + ") on a box another game writes [op0=" + N(bk.op[0]) + " op1=" + N(bk.op[1]) + " op2=" + N(bk.op[2])
+                + " op3=" + N(bk.op[3]) + "; holdLand=" + N(bk.road[kArrRoadOneTick]) + " ownerLone=" + N(bk.road[kArrRoadOwner]) + " areaLone="
+                + N(bk.road[kArrRoadArea]) + "] - " + N(bk.noted) + " JOURNALLED (an answer within " + N((long long)(kItArrangeKeepMs / 1000u))
+                + " s keeps this game's cells, the holder's counts), " + N(notNoted) + " DROPPED;" + why
+                + (off > 0 ? " " + N((long long)off) + " record(s) whose units do not sum to zero (not a pure rearrangement: the holder's count of them stands);" : std::string())
+                + " journal moves=" + N((long long)mv.size()) + " (arrangeNoted=" + N(g_arrNoted) + ")";
+            if (notNoted > 0) RateLogErr(sw_qd, line); else RateLogOut(sw_qd, line);
+        }
+    }
+    g_itArrangeBulk.clear();
 }
 /* 1 = an ordinary answer for the box is merged over this game's journal (*moves), coopinv::ArrangeApplies; an old journal ends here */
 int ItArrangeFor(const std::string& key, std::vector<coopinv::HeldMove>* moves)
@@ -46163,7 +46206,7 @@ int ItArrangeFor(const std::string& key, std::vector<coopinv::HeldMove>* moves)
     *moves = j->second.moves;
     return 1;
 }
-void ItArrangeClear() { g_itArrange.clear(); }   /* the world teardown: the journals name the world that is going */
+void ItArrangeClear() { g_itArrange.clear(); g_itArrangeBulk.clear(); }   /* the world teardown: the journals name the world that is going */
 /* ItParityApply, an ordinary answer merged over the journal: the line that says so, and this game's rows the box refused (an item gone) */
 void ItArrangeKeptSay(const std::string& key, long long ours, long long holders, const std::vector<int>& holderAt, const std::vector<int>& placed)
 {
