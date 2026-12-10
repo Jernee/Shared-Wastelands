@@ -736,6 +736,84 @@ inline int QuickRowEnd(int state, int pendOpen, unsigned int ageMs)
     return (state == kQoSent && pendOpen == 0) ? kQoAnswered : kQoCapped;
 }
 
+/* inventory-049 eighth pass: THE HOLD ENDS ON THE RECORD, NOT ON THE ANSWER. A writer answers a request in tens of milliseconds, but the
+   record it writes after serving it can come a second or more later, and a record written before it served the request can still arrive
+   in between. Released at the answer (kQoAnswered above), the row let that record in and the box lost the change on screen until the
+   next record put it back. So an answered row is not freed: it goes to kQoAwait, a third state. It no longer holds as "request open"
+   (QuickRowHolds answers 0 for it), but the box's live apply and the parity open answer keep every record that does not show the
+   change out (held=after-request), until a record shows it, the grace clock runs out, or the 15 s absolute cap is reached.
+   A record SHOWS the change when its units of the row's item reached what the click asked: expect = baseUnits + delta, where baseUnits
+   is the newest kept record's units of the item when the row's first request went out, plus every other open row's delta on the same
+   box and item, and delta = +units for a give and -units for a take. A give is shown when the record holds at least expect, and a take
+   when it holds at most max(expect, 0). baseHave 0 means no record was kept when the request went out, so there is nothing to compare,
+   and the first record releases the row (the old rule). The grace is 4 s, under the request table's 10 s lapse: a change the writer
+   refused outright (or never applies) does not hold the box for long. A row whose requests were all refused ends at the answer and is
+   never kQoAwait (QuickAnsweredNext). */
+const int kQoAwait = 3;
+const unsigned int kQoAwaitGraceMs = 4000u;
+const int kQoShown = 4, kQoGrace = 5;
+inline int QuickRecordShows(int give, int baseHave, long long baseUnits, long long recUnits, long long units)
+{
+    if (baseHave == 0 || units <= 0) return 1;
+    const long long expect = baseUnits + ((give != 0) ? units : -units);
+    if (give != 0) return (recUnits >= expect) ? 1 : 0;
+    return (recUnits <= ((expect > 0) ? expect : 0)) ? 1 : 0;
+}
+/* an awaiting row against one record (recordShows: QuickRecordShows of that record; 0 when there is no record to test, only the clock):
+   kQoHolds, kQoShown (released by the record), kQoGrace (the grace ran out), kQoCapped (the absolute cap since the click) */
+inline int QuickAwaitEnd(int recordShows, unsigned int awaitMs, unsigned int ageMs)
+{
+    if (ageMs >= kQoSentCapMs) return kQoCapped;
+    if (recordShows != 0) return kQoShown;
+    if (awaitMs >= kQoAwaitGraceMs) return kQoGrace;
+    return kQoHolds;
+}
+/* an answered row: answeredOk the requests answered yes, answeredNo those refused (a lapse counts neither). Every request refused:
+   nothing will change in the writer's record, so the row ends now (kQoFree). Anything else waits for the record (kQoAwait). */
+inline int QuickAnsweredNext(int answeredOk, int answeredNo)
+{
+    return (answeredNo > 0 && answeredOk == 0) ? kQoFree : kQoAwait;
+}
+/* 1 = an entry in `state`, `ageMs` old (since the click), `awaitMs` since its answer, is still live (the reaper's test) */
+inline int QuickRowLive(int state, unsigned int ageMs, unsigned int awaitMs)
+{
+    if (state == kQoRecorded) return (ageMs < kQoRecordedCapMs) ? 1 : 0;
+    if (state == kQoSent) return (ageMs < kQoSentCapMs) ? 1 : 0;
+    if (state == kQoAwait) return (ageMs < kQoSentCapMs && awaitMs < kQoAwaitGraceMs) ? 1 : 0;
+    return 0;
+}
+
+/* inventory-049 eighth pass: THE CELL IS NOT INVENTED HERE. A quick give into a box another game writes is undone at the drain and its
+   units held in escrow (ItShowStart, kShowGive) - before this pass the box showed nothing of it from the drain until the writer's record,
+   and the record put it in the cell the writer chose. The request names a cell (ItemRequestMsg ownerX / ownerY - the cell this game's
+   engine used), and the writer places a new object exactly there when that cell is free on its copy (ItPlace, exact first), and moves
+   it only when it is taken. So the give is SHOWN in the box at exactly the named cell (a display copy, behind the applying guard, never
+   published) only when this game's copy can vouch for that cell:
+     newObject:  the engine made a new object in the box (after the undo the named cell is empty) - not units onto a stack already
+                 there: the writer builds a new stack for that at its own first free cell (ItOwnerGive never merges at the build);
+     notPack:    not a backpack (its contents are not copied);
+     current:    this game's copy shows the writer's newest kept record (BoxShowsNewestRecord) - else the engine chose the cell on an
+                 older layout, and the writer may have something there;
+     made:       a copy could be made and placed in exactly that cell.
+   Any other give is NOT shown: it appears when the writer's record brings it, in the writer's cell. A take names the cell it takes from
+   (its source in the box); its show road lifts the item out of that cell at once. No shape shows an item in a cell this game picked. */
+const int kQcShown = 0, kQcRise = 1, kQcPack = 2, kQcBehind = 3, kQcNotMade = 4;
+inline int QuickCellRule(int newObject, int notPack, int current, int made)
+{
+    if (newObject == 0) return kQcRise;
+    if (notPack == 0) return kQcPack;
+    if (current == 0) return kQcBehind;
+    return (made != 0) ? kQcShown : kQcNotMade;
+}
+inline const char* QuickCellName(int v)
+{
+    return v == kQcShown ? "shown in the box at the cell the request names (the writer places it there)"
+         : v == kQcRise ? "not shown: units onto a stack already in the box (the writer builds the stack in a cell of its own choosing)"
+         : v == kQcPack ? "not shown: a backpack (its contents are not copied)"
+         : v == kQcBehind ? "not shown: this game's copy is behind the writer's newest record (the cell was chosen on an older layout)"
+         : v == kQcNotMade ? "not shown: no copy could be made or placed in exactly that cell" : "?";
+}
+
 /* A RECORDED CLICK THAT DID NOT BECOME A JOB at the drain, on a box another game writes (heldBox). give: a GIVE; dstSeen: any change
    rang in the destination inside the row's window, claimed by another road or not; srcStill: the source stack is still the object in
    its cell; units: what the source lost. The raw write lowered our stack and nothing of it reached the box's writer:

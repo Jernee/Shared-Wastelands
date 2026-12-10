@@ -4663,8 +4663,16 @@ ItRcGiveRow g_rcRow[kRcRowCap];
    holds (coopbrec::kBlvHoldRequest) and BoxLiveAskTrack starts its after-request wait when it ends. A box with nothing in flight is
    never held by this. MAIN THREAD (the click detour and the drain). */
 const int kQoCap = 2 * kRcRowCap;
-struct ItQxOpen { int state; char key[kBoxKeyCap]; DWORD at; int give; char sid[kSidCap]; int idN; unsigned int ids[kRcPieceCap]; };
+/* eighth pass: awaitAt - when its last request was answered (kQoAwait: the hold now waits for the writer's RECORD to show the change,
+   rcgive::QuickAwaitEnd); units - what its requests asked (g_pend quantity, summed); baseHave / baseUnits - the newest kept record's
+   units of the item when its first request went out, plus the other open rows' changes on the box and item (QuickRecordShows);
+   okN / noN - its requests answered yes / refused (ItQxOpenAnswerNote); shownN - its gives shown in the box at their named cell */
+struct ItQxOpen { int state; char key[kBoxKeyCap]; DWORD at; int give; char sid[kSidCap]; int idN; unsigned int ids[kRcPieceCap];
+                  DWORD awaitAt; long long units; int baseHave; long long baseUnits; int okN, noN; int shownN; };
 ItQxOpen g_qxOpen[kQoCap];
+/* eighth pass: the in-flight entry (1-based) whose give pieces ItCrossTransfer is sending now - ItShowStart shows such a give in the box at
+   the cell its request names (ItQxShowInBox); 0 = not a quick transfer's give. Set and cleared around the call by ItRcGiveRun. */
+int g_qxCellH = 0;
 long long g_qxOpenFull = 0;
 long long g_qxOpenReaped = 0;   /* slots freed by the sweep in ItQxOpenNew (a click refused / never answered) */
 long long g_qxOpenLines = 0;
@@ -4689,9 +4697,8 @@ int ItQxOpenNew(const char* key, int give, const char* sid)
             ItQxOpen& o = g_qxOpen[i];
             if (o.state == rcgive::kQoFree) continue;
             const unsigned int age = (unsigned int)(nowMs - o.at);
-            const int live = (o.state == rcgive::kQoRecorded) ? (age < rcgive::kQoRecordedCapMs)
-                           : (o.state == rcgive::kQoSent) ? (age < rcgive::kQoSentCapMs) : 0;
-            if (live == 0) { std::memset(&o, 0, sizeof(o)); ++g_qxOpenReaped; }
+            const unsigned int awaitAge = (o.state == rcgive::kQoAwait) ? (unsigned int)(nowMs - o.awaitAt) : 0u;
+            if (rcgive::QuickRowLive(o.state, age, awaitAge) == 0) { std::memset(&o, 0, sizeof(o)); ++g_qxOpenReaped; }
         }
     }
     for (int i = 0; i < kQoCap; ++i)
@@ -4721,12 +4728,33 @@ void ItQxOpenEnd(int h, const char* why)
     if (ItQxOpenSay() != 0) DebugLog(ItQxOpenHead(o) + ": ended - " + std::string(why) + " (the box's live apply no longer waits for it)");
     o.state = rcgive::kQoFree;
 }
-/* the drain's job asked the writer: request `id` (a g_pend row on the box) is this entry's */
-void ItQxOpenSent(int h, unsigned int id)
+/* the drain's job asked the writer: request `id` (a g_pend row on the box, `units` of the item) is this entry's. eighth pass: at the
+   first request the record the change is measured against is taken - the newest kept record's units of the item (coop::BoxKeptSidUnits),
+   plus the change every other open row on the box and item asked (its record has not shown it yet either) */
+void ItQxOpenSent(int h, unsigned int id, int units)
 {
     if (h <= 0 || h > kQoCap) return;
     ItQxOpen& o = g_qxOpen[h - 1];
     if (o.state == rcgive::kQoFree) return;
+    if (o.idN == 0)
+    {
+        long long base = 0;
+        o.baseHave = 0;
+        const long long kept = coop::BoxKeptSidUnits(o.key, o.sid, &o.baseHave);
+        if (o.baseHave != 0)
+        {
+            base = kept;
+            for (int i = 0; i < kQoCap; ++i)
+            {
+                const ItQxOpen& e = g_qxOpen[i];
+                if (i == h - 1 || (e.state != rcgive::kQoSent && e.state != rcgive::kQoAwait) || e.idN == 0) continue;
+                if (std::strncmp(e.key, o.key, kBoxKeyCap) != 0 || std::strncmp(e.sid, o.sid, kSidCap) != 0) continue;
+                base += (e.give != 0) ? e.units : -e.units;
+            }
+        }
+        o.baseUnits = base;
+    }
+    if (units > 0) o.units += units;
     if (o.idN < kRcPieceCap) o.ids[o.idN++] = id;
     if (o.state != rcgive::kQoSent && ItQxOpenSay() != 0)
         DebugLog(ItQxOpenHead(o) + ": request " + N((long long)id) + " sent - the box's live apply holds until it is answered");
@@ -4738,7 +4766,22 @@ void ItQxOpenSettle(int h)
     if (h <= 0 || h > kQoCap) return;
     if (g_qxOpen[h - 1].state == rcgive::kQoRecorded) ItQxOpenEnd(h, "the row's job sent no request (its units took the back road, or nothing was paired)");
 }
-void ItQxOpenClearAll() { for (int i = 0; i < kQoCap; ++i) g_qxOpen[i].state = rcgive::kQoFree; }
+void ItQxOpenClearAll() { for (int i = 0; i < kQoCap; ++i) g_qxOpen[i].state = rcgive::kQoFree; g_qxCellH = 0; }
+/* eighth pass: request `id` was answered (ItShowSettle - every answer and lapse passes there): yes 1, refused 0, lapsed -1. A row whose
+   requests were all refused ends at its answer (rcgive::QuickAnsweredNext); a yes makes it wait for the writer's record. MAIN THREAD. */
+void ItQxOpenAnswerNote(unsigned int id, int yes)
+{
+    if (id == 0u || yes < 0) return;
+    for (int i = 0; i < kQoCap; ++i)
+    {
+        ItQxOpen& o = g_qxOpen[i];
+        if (o.state != rcgive::kQoSent && o.state != rcgive::kQoAwait) continue;
+        for (int k = 0; k < o.idN; ++k)
+            if (o.ids[k] == id) { if (yes != 0) ++o.okN; else ++o.noN; return; }
+    }
+}
+/* eighth pass: one of the entry's gives is shown in the box at its named cell (ItQxShowInBox) */
+void ItQxOpenShownNote(int h) { if (h > 0 && h <= kQoCap && g_qxOpen[h - 1].state != rcgive::kQoFree) ++g_qxOpen[h - 1].shownN; }
 /* ItQxOpenOn is defined below, in namespace coop - every call is after it. A declaration here would
    sit in this file's anonymous namespace and name a different function, which is what made the three
    calls below ambiguous (MSVC C2668) in the first VS2010 build. */
@@ -4778,7 +4821,14 @@ struct ItRcGiveArm { int armed; int refuseOffMain; int give; void* ourCh; unsign
 const int kQxRecorded = 0, kQxRefNotThisRoad = 1, kQxRefUnread = 2, kQxRefFull = 3, kQxRefOffMain = 4, kQxNotJob = 5, kQxPutBack = 6,
           kQxLost = 7, kQxEscaped = 8, kQxTakeRides = 9, kQxTakeReask = 10, kQxTakeStands = 11,
           kQxPassNotThisRoad = 12, kQxPassRowOpen = 13, kQxRefUnreadSide = 14, kQxUnknownBox = 15, kQxPackSide = 16, kQxPackRefused = 17,
-          kQxRowHeld = 18, kQxRowAnswered = 19, kQxRowCapped = 20, kQxCount = 21;
+          kQxRowHeld = 18, kQxRowAnswered = 19, kQxRowCapped = 20,
+          kQxAwaitHeld = 21, kQxAwaitShown = 22, kQxAwaitGrace = 23, kQxAwaitRefused = 24, kQxCellShown = 25, kQxCellNot = 26,
+          kQxCellRemoved = 27, kQxCellKept = 28, kQxCount = 29;
+/* eighth pass: itemQuick8[awaitHeld,awaitShown,awaitGrace,awaitRefused,cellShown,cellNotShown,cellRemoved,cellKept] - records (live
+   apply or parity open answer) held because an answered row's change is not in them yet; rows released because a record showed it /
+   because the 4 s grace ran out; rows ended at the answer because every request was refused; gives shown in the box at their named
+   cell (rcgive::kQcShown); gives not shown (any other QuickCellRule case, the line names it); shown copies taken out again on a
+   refusal or lapse; shown copies left to the writer's record on a yes. */
 /* seventh pass: itemQuick pack[side,refused] - pack windows read as their character's side (rcgive::kPkChar) / pack windows that named
    no character (another rcgive::PackSideOf case; said on the REFUSED line when his box is in the other window, else on its own line,
    at most once a minute). hold[held,answered,capped] - live applies of a box held by an open quick-transfer row of ours
@@ -8581,6 +8631,12 @@ struct ItPending
     int sentFieldsOk;
     float sentQuality;
     int sentLevel;
+    /* inventory-049 eighth pass: a quick GIVE into a box another game writes, SHOWN in that box at the cell its request names
+       (ItQxShowInBox) - a copy behind the applying guard, never published: qxBoxObj the copy (compared only, never read through),
+       qxBoxX / qxBoxY its cell (the request's ownerX / ownerY). A yes leaves it to the writer's record, which replaces the box; a
+       refusal or a lapse takes it out again if it is still the object in that cell (ItQxShowInBoxEnd). 0 = none shown. */
+    void* qxBoxObj;
+    int qxBoxX, qxBoxY;
 };
 ItPending g_pend[kPendCap];
 /* T-215 B4-2: THE COUNTER'S KEEPER AS IT WAS WHEN THE ENGINE MOVED THE MONEY (ItKeeperResolveAtMove). `bld` / `keeper` are valid only
@@ -15049,6 +15105,107 @@ int ItShowSameSidAtPod(::InventorySection* sec, int x, int y, const char* wantSi
     __except (EXCEPTION_EXECUTE_HANDLER) { same = 0; }
     return same;
 }
+/* inventory-049 eighth pass: MAIN THREAD, behind the applying guard (nothing rings, nothing is published) - `item` into `sec` at exactly
+   (x,y) by the engine's fit test (never relocated), or (put 0) `item` out of `inv` again. The window is redrawn. 1 done, 0 not, -1 faulted.
+   No std::string here (C2712). */
+int ItQxBoxCopyPod(::InventorySection* sec, ::Inventory* inv, void* item, int x, int y, int put)
+{
+    int r = 0;
+    const LONG prev = ::InterlockedExchange(&g_itApplyingThread, (LONG)::GetCurrentThreadId());
+    __try
+    {
+        if (put != 0)
+        {
+            if (ItUndoCellRule(sec, (::Item*)item, x, y, undoarm::kCellFits)) { sec->placeItemDirect((::Item*)item, x, y); sec->recomputeWeight(); r = 1; }
+        }
+        else
+        {
+            void* gone = (void*)inv->takeItemOut((::Item*)item, -1, true);
+            r = (gone == item) ? 1 : 0;
+        }
+        if (r == 1 && inv != 0) { inv->markChanged(); ItGuardNoteInv(inv); inv->redrawPanel(); }
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) { r = -1; }
+    ::InterlockedExchange(&g_itApplyingThread, prev);
+    return r;
+}
+/* inventory-049 eighth pass: THE GIVE IS SHOWN IN HIS BOX AT THE CELL ITS REQUEST NAMES, or not at all (rcgive::QuickCellRule). Called by
+   ItShowStart once a quick give's units are in escrow (esc) and its request is out (p->ghostX / ghostY = the request's ownerX / ownerY,
+   the cell this game's engine used). A copy of the escrowed item goes into that cell, behind the guard; the writer places its own object
+   there (ItOwnerGive: ItPlace takes a free named cell exactly), so when the writer's record replaces the box nothing moves. MAIN THREAD. */
+void ItQxShowInBox(ItPending* p, void* esc)
+{
+    const int h = g_qxCellH;
+    if (p == 0 || esc == 0 || h <= 0 || p->dir == 0 || p->ghostIsBox == 0 || p->qxBoxObj != 0) return;
+    void* bld = 0;
+    ::Inventory* binv = 0;
+    ::InventorySection* bsec = (p->ghostBag.has == 0) ? ItBoxSection(p->ghostBoxKey, std::string(p->ghostSection), &bld, &binv) : 0;
+    void* at = 0;
+    /* a new object: after the undo the named cell is empty (units onto his stack leave that stack there; a merged give rebuilt it) */
+    const int newObject = (bsec != 0 && binv != 0 && ItSlotInSectionWhy(bsec, p->ghostX, p->ghostY) == 1
+                           && ItGetAtPod(bsec, p->ghostX, p->ghostY, &at) == 1 && at == 0) ? 1 : 0;
+    const int notPack = (p->bagSent == 0 && p->ghostBag.has == 0) ? 1 : 0;
+    const int current = (newObject != 0 && notPack != 0 && coop::BoxShowsNewestRecord(p->ghostBoxKey) == 1) ? 1 : 0;
+    int made = 0;
+    ::Item* copy = 0;
+    if (current != 0)
+    {
+        ItEntry fe; ItClear(&fe);
+        int q = 0;
+        if (ItReadFields(esc, &fe) == 1 && ItIntPod(esc, kItemQuantity, &q) != 0 && q > 0)
+        {
+            ItemMoveMsg m;
+            ItMsgFromEntry(fe, &m);
+            m.quantity = q;
+            copy = ItCreateItem(0, m, 1);
+            if (copy != 0)
+            {
+                if (ItQxBoxCopyPod(bsec, binv, (void*)copy, p->ghostX, p->ghostY, 1) == 1) made = 1;
+                else { ItDestroyPod((void*)copy, "coop inventory-049: a quick give's copy that would not go into its named cell"); copy = 0; }
+            }
+        }
+    }
+    const int v = rcgive::QuickCellRule(newObject, notPack, current, made);
+    if (v == rcgive::kQcShown)
+    {
+        p->qxBoxObj = (void*)copy; p->qxBoxX = p->ghostX; p->qxBoxY = p->ghostY;
+        ++g_qx[kQxCellShown];
+        ItQxOpenShownNote(h);
+    }
+    else ++g_qx[kQxCellNot];
+    if (ItQxOpenSay() != 0)
+        DebugLog("[ITEMS] quick transfer give " + N((long long)p->id) + " of '" + std::string(p->baseSid) + "' x" + N((long long)p->quantity)
+                 + " into box '" + std::string(p->ghostBoxKey) + "' " + std::string(p->ghostSection) + " " + N((long long)p->ghostX) + ","
+                 + N((long long)p->ghostY) + ": " + rcgive::QuickCellName(v) + " (itemQuick8 cellShown=" + N(g_qx[kQxCellShown])
+                 + " cellNotShown=" + N(g_qx[kQxCellNot]) + ")");
+}
+/* inventory-049 eighth pass: the answer for a give shown in his box (ItQxShowInBox). yes: the copy is left - the writer's record replaces
+   the box, and the held record that does not show the give yet waits (ItQxAwaitHolds). refused / lapsed: the copy comes out again,
+   only if it is still the object in its cell (a record that replaced the box took it already). MAIN THREAD. */
+void ItQxShowInBoxEnd(ItPending& p, int keep)
+{
+    if (p.qxBoxObj == 0) return;
+    void* const obj = p.qxBoxObj;
+    p.qxBoxObj = 0;
+    if (keep != 0) { ++g_qx[kQxCellKept]; return; }
+    void* bld = 0;
+    ::Inventory* binv = 0;
+    ::InventorySection* bsec = ItBoxSection(p.ghostBoxKey, std::string(p.ghostSection), &bld, &binv);
+    void* at = 0;
+    int out = 0;
+    if (bsec != 0 && binv != 0 && ItSlotInSectionWhy(bsec, p.qxBoxX, p.qxBoxY) == 1 && ItGetAtPod(bsec, p.qxBoxX, p.qxBoxY, &at) == 1 && at == obj
+        && ItShowSameSidAtPod(bsec, p.qxBoxX, p.qxBoxY, p.baseSid) == 1)
+    {
+        out = ItQxBoxCopyPod(bsec, binv, obj, p.qxBoxX, p.qxBoxY, 0);
+        if (out == 1) ItDestroyPod(obj, "coop inventory-049: a refused quick give's copy in the box another game writes");
+    }
+    ++g_qx[kQxCellRemoved];
+    if (ItQxErrSay(kQxCellRemoved) != 0)
+        DebugLog("[ITEMS] quick transfer give " + N((long long)p.id) + " of '" + std::string(p.baseSid) + "' into box '" + std::string(p.ghostBoxKey)
+                 + "' was not taken by its writer: the copy shown at " + std::string(p.ghostSection) + " " + N((long long)p.qxBoxX) + ","
+                 + N((long long)p.qxBoxY) + std::string(out == 1 ? " is taken out again" : " is no longer there (the box was replaced) - nothing to take out")
+                 + "; our units go back as before (itemQuick8 cellRemoved=" + N(g_qx[kQxCellRemoved]) + ")");
+}
 /* MAIN THREAD, from ItCrossTransfer right after the request went out. Anything unexpected leaves today's road (the put-back stands
    until the answer) - never a half-held move. */
 void ItShowStart(ItPending* p, int dir, int isSplit, int merged, int recreated, int aiTakeOne, int keepToday, int trade,
@@ -15084,6 +15241,7 @@ void ItShowStart(ItPending* p, int dir, int isSplit, int merged, int recreated, 
             if (hb != 0 && ItBoxPosPod(hb, p->showBoxPos) != 0) p->showBoxPosOk = 1;
             else if (src.kind == kKindBox) { std::memcpy(p->showBoxPos, src.boxPos, sizeof(p->showBoxPos)); p->showBoxPosOk = 1; }
         }
+        ItQxShowInBox(p, esc);   /* inventory-049 eighth pass: a quick give into his box - shown at its named cell, or not at all */
         return;
     }
     if (dir != 0)
@@ -15102,6 +15260,7 @@ void ItShowStart(ItPending* p, int dir, int isSplit, int merged, int recreated, 
             if (hb != 0 && ItBoxPosPod(hb, p->showBoxPos) != 0) p->showBoxPosOk = 1;
             else if (src.kind == kKindBox) { std::memcpy(p->showBoxPos, src.boxPos, sizeof(p->showBoxPos)); p->showBoxPosOk = 1; }
         }
+        ItQxShowInBox(p, esc);   /* inventory-049 eighth pass: a quick give into his box - shown at its named cell, or not at all */
         return;
     }
     /* TAKE: the other window, where the put-back filed it (allowRelocate 0 there: exactly its old cell) */
@@ -15623,6 +15782,12 @@ void ItShowSettle(ItPending& p, int ok, int ourHalfDone, int lapsed)
 {
     const int giveLine = (p.showKind == coopshow::kShowGive && p.hdLine != 0) ? 1 : 0;
     const int act = (giveLine != 0) ? coopshow::SettleAction(p.showKind, ok, ourHalfDone, p.showHolderMoved, p.showAbsorbed) : 0;
+    /* inventory-049 eighth pass: the quick transfer's in-flight entry learns the answer (yes / refused; a lapse is neither), and a give shown
+       in his box at its named cell is left to the writer's record on a yes, taken out again on anything else - before the escrow settles */
+    if (p.ghostIsBox != 0) ItQxOpenAnswerNote(p.id, (lapsed != 0) ? -1 : (ok != 0 && ourHalfDone != 0) ? 1 : 0);
+    if (p.qxBoxObj != 0)
+        ItQxShowInBoxEnd(p, (p.showKind == coopshow::kShowGive
+                             && coopshow::SettleAction(p.showKind, ok, ourHalfDone, p.showHolderMoved, p.showAbsorbed) == coopshow::kStDestroy) ? 1 : 0);
     const int wasShown = (p.showKind != coopshow::kShowNone) ? 1 : 0;   /* T-1463: an exchange settles here */
     const long long keptBefore = g_showTake[5];
     ItShowSettleBody(p, ok, ourHalfDone, lapsed);
@@ -31273,8 +31438,39 @@ void ItQxNoteSends(int h, unsigned int id0)
         const ItPending& q = g_pend[p];
         if (q.used == 0 || q.ghostIsBox == 0 || (unsigned int)(q.id - id0) >= span) continue;
         if (std::strncmp(q.ghostBoxKey, g_qxOpen[h - 1].key, kBoxKeyCap) != 0) continue;
-        ItQxOpenSent(h, q.id);
+        ItQxOpenSent(h, q.id, q.quantity);
     }
+}
+/* eighth pass: an answered entry stops waiting for the writer's record - `end` rcgive::kQoShown / kQoGrace / kQoCapped */
+void ItQxAwaitEnd(int h, int end, unsigned int age)
+{
+    if (h <= 0 || h > kQoCap) return;
+    ItQxOpen& o = g_qxOpen[h - 1];
+    if (o.state != rcgive::kQoAwait) return;
+    const unsigned int waited = (unsigned int)(::GetTickCount() - o.awaitAt);
+    if (end == rcgive::kQoShown)
+    {
+        ++g_qx[kQxAwaitShown];
+        ItQxOpenEnd(h, ("the writer's record shows the change " + N((long long)waited) + " ms after the answer (" + N((long long)age)
+                        + " ms after the click) - it goes in (itemQuick8 awaitShown=" + N(g_qx[kQxAwaitShown]) + ")").c_str());
+        return;
+    }
+    if (end == rcgive::kQoGrace)
+    {
+        ++g_qx[kQxAwaitGrace];
+        if (ItQxErrSay(kQxAwaitGrace) != 0)
+            ErrorLog(ItQxOpenHead(o) + ": no record of the writer showed the change within " + N((long long)rcgive::kQoAwaitGraceMs) + " ms of the"
+                     " answer (asked " + std::string(o.give != 0 ? "+" : "-") + N(o.units) + " on " + N(o.baseUnits) + ", "
+                     + N((long long)o.okN) + " yes / " + N((long long)o.noN) + " refused) - the hold ends, the writer's record goes in"
+                       " (itemQuick8 awaitGrace=" + N(g_qx[kQxAwaitGrace]) + ")");
+        o.state = rcgive::kQoFree;
+        return;
+    }
+    ++g_qx[kQxRowCapped];
+    if (ItQxErrSay(kQxRowCapped) != 0)
+        ErrorLog(ItQxOpenHead(o) + ": the hold on the box's live apply ENDED BY THE CLOCK after " + N((long long)age) + " ms (answered, the"
+                 " record never showed it) - the writer's record goes in (itemQuick hold[capped]=" + N(g_qx[kQxRowCapped]) + ")");
+    o.state = rcgive::kQoFree;
 }
 /* 1 = one of this game's quick transfers is in flight on `key` (rcgive::QuickRowHolds); entries whose hold has ended are ended here,
    with the reason (answered, or capped by the clock). stateOut: the strongest state seen (kQoSent over kQoRecorded). MAIN THREAD. */
@@ -31288,11 +31484,17 @@ int ItQxOpenOn(const std::string& key, int* stateOut)
     {
         ItQxOpen& o = g_qxOpen[i];
         if (o.state == rcgive::kQoFree || std::strncmp(o.key, key.c_str(), kBoxKeyCap) != 0) continue;
+        const unsigned int age = (unsigned int)(now - o.at);
+        if (o.state == rcgive::kQoAwait)
+        {   /* eighth pass: answered, waiting for the record - not "request open"; only the clock is read here (ItQxAwaitHolds tests records) */
+            const int aEnd = rcgive::QuickAwaitEnd(0, (unsigned int)(now - o.awaitAt), age);
+            if (aEnd != rcgive::kQoHolds) ItQxAwaitEnd(i + 1, aEnd, age);
+            continue;
+        }
         int pendOpen = 0;
         for (int k = 0; k < o.idN && pendOpen == 0; ++k)
             for (int p = 0; p < kPendCap; ++p)
                 if (g_pend[p].used != 0 && g_pend[p].id == o.ids[k]) { pendOpen = 1; break; }
-        const unsigned int age = (unsigned int)(now - o.at);
         const int end = rcgive::QuickRowEnd(o.state, pendOpen, age);
         if (end == rcgive::kQoHolds)
         {
@@ -31303,10 +31505,24 @@ int ItQxOpenOn(const std::string& key, int* stateOut)
         if (end == rcgive::kQoAnswered)
         {
             ++g_qx[kQxRowAnswered];
-            ItQxOpenEnd(i + 1, ("its request(s) are no longer open (answered, or lapsed by the request table) after " + N((long long)age)
-                               + " ms - the writer's next record goes in (after-request"
-                               " wait: a record not above the ones kept while it was open still waits) (itemQuick hold[answered]="
-                               + N(g_qx[kQxRowAnswered]) + ")").c_str());
+            if (rcgive::QuickAnsweredNext(o.okN, o.noN) == rcgive::kQoFree)
+            {   /* every request refused: the writer's record will not change for it - nothing to wait for */
+                ++g_qx[kQxAwaitRefused];
+                ItQxOpenEnd(i + 1, ("its request(s) were refused after " + N((long long)age) + " ms - nothing to wait for in the writer's record"
+                                   " (itemQuick hold[answered]=" + N(g_qx[kQxRowAnswered]) + " awaitRefused=" + N(g_qx[kQxAwaitRefused]) + ")").c_str());
+                continue;
+            }
+            /* eighth pass: NOT freed at the answer - the writer's next record may still carry the old contents. It waits for a record
+               that shows the change (ItQxAwaitHolds), the grace or the cap. */
+            o.state = rcgive::kQoAwait;
+            o.awaitAt = (now != 0) ? now : 1;
+            if (ItQxOpenSay() != 0)
+                DebugLog(ItQxOpenHead(o) + ": answered after " + N((long long)age) + " ms (yes " + N((long long)o.okN) + ", refused "
+                         + N((long long)o.noN) + ") - the box's live apply now holds every record that does not show the change yet"
+                           " (held=after-request: " + std::string(o.give != 0 ? "at least " : "at most ")
+                         + N(o.baseHave != 0 ? (o.baseUnits + (o.give != 0 ? o.units : -o.units)) : 0LL) + " of '" + std::string(o.sid) + "'"
+                         + std::string(o.baseHave != 0 ? "" : ", no record was kept to compare with: the first record goes in")
+                         + "; grace " + N((long long)rcgive::kQoAwaitGraceMs) + " ms) (itemQuick hold[answered]=" + N(g_qx[kQxRowAnswered]) + ")");
         }
         else
         {
@@ -31318,6 +31534,30 @@ int ItQxOpenOn(const std::string& key, int* stateOut)
             o.state = rcgive::kQoFree;
         }
     }
+    return holds;
+}
+/* eighth pass: 1 = a record of `key` holding `items` must wait - an answered quick transfer of ours on the box (kQoAwait) is not in it
+   yet (rcgive::QuickRecordShows). Entries the record shows, or whose grace or cap ran out, are ended here, with the reason. Asked by the
+   box's live apply (BoxLiveApplyOne, said as held=after-request) and the parity open answer (ItParityApply, deferred). MAIN THREAD. */
+int ItQxAwaitHolds(const std::string& key, const std::vector<cooppar::ParityItem>& items)
+{
+    if (key.empty()) return 0;
+    const DWORD now = ::GetTickCount();
+    int holds = 0;
+    for (int i = 0; i < kQoCap; ++i)
+    {
+        ItQxOpen& o = g_qxOpen[i];
+        if (o.state != rcgive::kQoAwait || std::strncmp(o.key, key.c_str(), kBoxKeyCap) != 0) continue;
+        long long rec = 0;
+        for (size_t k = 0; k < items.size(); ++k)
+            if (items[k].baseSid == o.sid) rec += (items[k].quantity > 0) ? items[k].quantity : 1;
+        const int shows = rcgive::QuickRecordShows(o.give, o.baseHave, o.baseUnits, rec, o.units);
+        const unsigned int age = (unsigned int)(now - o.at);
+        const int end = rcgive::QuickAwaitEnd(shows, (unsigned int)(now - o.awaitAt), age);
+        if (end == rcgive::kQoHolds) { holds = 1; continue; }
+        ItQxAwaitEnd(i + 1, end, age);
+    }
+    if (holds != 0) ++g_qx[kQxAwaitHeld];
     return holds;
 }
 void ItRcGiveDrainPass(const int* idx, int n, int* consumed, int* first)
@@ -32143,8 +32383,10 @@ void ItRcGiveRun(int j, int* consumed, int curK)
         const long long lost0 = g_splitUnitLost;
         g_ctStAlso = r.item;   /* T-1260: the right-clicked item is the engine's source (a piece's object may stand for it) */
         const unsigned int qxId0 = g_reqNextId;
+        g_qxCellH = (r.give != 0 && r.net == 0) ? jb.row.qxOpen : 0;   /* eighth pass: ItShowStart shows this give at its named cell (ItQxShowInBox) */
         ItCrossTransfer((r.give != 0) ? 1 : 0, src, jb.srcUid, s_d, jb.dstUid, jb.verdict, 0, 0, 0, (pr == rcgive::kPrMergedGive) ? 1 : 0,
                         0, 1);   /* T-1266 fold 1 (M5): callerEnds - a piece not undone is moved back below (ItRcMoveBack), never removed under it */
+        g_qxCellH = 0;
         ItQxNoteSends(jb.row.qxOpen, qxId0);   /* seventh pass */
         g_ctStAlso = 0;
         if (g_ctUndone == 0)
@@ -42929,6 +43171,9 @@ std::string ItemsDetail()
          + " itemQuick7[packSide,packRefused,holdHeld,holdAnswered,holdCapped,holdFull]="   /* inventory-049 seventh pass */
          + N(g_qx[kQxPackSide]) + "," + N(g_qx[kQxPackRefused]) + "," + N(g_qx[kQxRowHeld]) + "," + N(g_qx[kQxRowAnswered]) + ","
          + N(g_qx[kQxRowCapped]) + "," + N(g_qxOpenFull)
+         + " itemQuick8[awaitHeld,awaitShown,awaitGrace,awaitRefused,cellShown,cellNotShown,cellRemoved,cellKept]="   /* inventory-049 eighth pass */
+         + N(g_qx[kQxAwaitHeld]) + "," + N(g_qx[kQxAwaitShown]) + "," + N(g_qx[kQxAwaitGrace]) + "," + N(g_qx[kQxAwaitRefused]) + ","
+         + N(g_qx[kQxCellShown]) + "," + N(g_qx[kQxCellNot]) + "," + N(g_qx[kQxCellRemoved]) + "," + N(g_qx[kQxCellKept])
          + " itemOwner2[unresolvedDeferred,notebookRefused,single,recordSlot,unknown,handbackAsked,handbackDeferred,handbackAnswered,handbackEndedNoAnswer,handbackServed]="
          + N(g_ownUnresolvedDeferred) + "," + N(g_ownNotebookRefused) + "," + N(g_ownSingle) + "," + N(g_ownRecordSlot) + ","
          + N(g_ownUnknown) + "," + N(g_handbackAsked) + "," + N(g_handbackDeferred) + "," + N(g_handbackAnswered) + ","
@@ -47543,6 +47788,13 @@ void ItParityApply(const cooppar::ParityBox& a)
     {
         ++g_openDeferredPending;
         if (shop != 0) ItOpenShopHeld(a.key, 'p');   /* T-1120: log only */
+        ItParityDefer(a.key); return;
+    }
+    /* inventory-049 eighth pass: an answered quick transfer of ours whose change this answer does not show yet - it would take the change
+       off the screen exactly as a stale record would (ItQxAwaitHolds; the answer is asked again, the grace bounds it) */
+    if (a.status == cooppar::kParityStatusContents && ItQxAwaitHolds(a.key, a.items) != 0)
+    {
+        ++g_openDeferredPending;
         ItParityDefer(a.key); return;
     }
     /* The answer's items are made in a scratch container borrowed from an active character's squad (ItAnyScratchContainer) by
@@ -63778,6 +64030,34 @@ void BoxAskOpened(const char* key)
     if (w.reqWasOpen == 0 || g > w.reqOpenGen) w.reqOpenGen = g;
     w.reqWasOpen = 1; w.reqClosedAt = 0;   /* the next look sees it open, or closes it then - never missed between two looks */
 }
+/* inventory-049 eighth pass (items.h): the kept record of a player's box another game writes, as BoxAskOpened finds it */
+long long BoxKeptSidUnits(const char* key, const char* sid, int* have)
+{
+    if (have != 0) *have = 0;
+    if (key == 0 || key[0] == 0 || sid == 0 || sid[0] == 0 || ItOnMainThread() == 0) return 0;
+    const std::string k(key, strnlen(key, kBoxKeyCap));
+    const std::string id = BoxRecIdLookup(k);
+    std::map<std::string, BoxRecKept>::const_iterator kr = g_boxRec.find(id);
+    std::map<std::string, BoxRecW>::const_iterator wi = g_boxRecW.find(id);
+    if (kr == g_boxRec.end() || wi == g_boxRecW.end() || coopbrec::BoxIsPlayerRec(kr->second.h.kind, kr->second.h.ownerSlot) == 0) return 0;
+    if (wi->second.roleMine == 1) return 0;   /* this game writes the box: nothing to wait for */
+    const std::string s(sid, strnlen(sid, kSidCap));
+    long long u = 0;
+    for (size_t i = 0; i < kr->second.items.size(); ++i)
+        if (kr->second.items[i].baseSid == s) u += (kr->second.items[i].quantity > 0) ? kr->second.items[i].quantity : 1;
+    if (have != 0) *have = 1;
+    return u;
+}
+int BoxShowsNewestRecord(const char* key)
+{
+    if (key == 0 || key[0] == 0 || ItOnMainThread() == 0) return -1;
+    const std::string k(key, strnlen(key, kBoxKeyCap));
+    const std::string id = BoxRecIdLookup(k);
+    std::map<std::string, BoxRecKept>::const_iterator kr = g_boxRec.find(id);
+    std::map<std::string, BoxRecW>::const_iterator wi = g_boxRecW.find(id);
+    if (kr == g_boxRec.end() || wi == g_boxRecW.end() || coopbrec::BoxIsPlayerRec(kr->second.h.kind, kr->second.h.ownerSlot) == 0) return -1;
+    return (wi->second.haveMine != 0 && wi->second.mineGen >= kr->second.h.generation) ? 1 : 0;
+}
 /* box record removals not sent (no link): sent once the link and the records are back, before any record is put into a box */
 std::set<std::string> g_boxGoneOwed;
 const size_t kBoxGoneOwedCap = 4096u;
@@ -67177,11 +67457,14 @@ int BoxLiveApplyOne(const std::string& id, const coopbrec::BoxHeader& kh, const 
     const int after = (stuckFree != 0) ? 0
                     : coopbrec::BoxLiveAfterRequest(w.reqClosedAt != 0 ? 1 : 0, kh.generation, w.reqOpenGen, (unsigned int)(now - w.reqClosedAt));
     if (w.reqClosedAt != 0 && after == 0) w.reqClosedAt = 0;
+    /* inventory-049 eighth pass: an answered quick transfer of ours holds every record that does not show its change yet - the hold ends
+       on the RECORD, not on the answer (rcgive::QuickRecordShows; grace kQoAwaitGraceMs). Asked only once the request-open hold is off. */
+    const int qxAwait = (reqOpen == 0 && stuckFree == 0) ? ItQxAwaitHolds(key, items) : 0;
     const int pending = ItBoxHasPendingMoves(b, key.c_str());
     const int win = ItParityWindowOpen(inv);
     const int cursor = (ItParityCursorBusy() != 0 && win != 0) ? 1 : 0;
     const int maker = (cooppar::ParityApplyGate((long long)items.size(), ItCanMakeItems()) == cooppar::kParityGateHold) ? 1 : 0;
-    const int c = coopbrec::BoxLiveChoice(w.haveMine, w.mineGen, kh.generation, reqOpen, pending, cursor, after, maker);
+    const int c = coopbrec::BoxLiveChoice(w.haveMine, w.mineGen, kh.generation, reqOpen, pending, cursor, (after != 0 || qxAwait != 0) ? 1 : 0, maker);
     if (c == coopbrec::kBlvNotNeeded) { w.applyState = coopbrec::kBasDone; w.applyTries = 0; w.liveWhy = 0; return 0; }
     if (c != coopbrec::kBlvApply)
     {
@@ -67197,6 +67480,11 @@ int BoxLiveApplyOne(const std::string& id, const coopbrec::BoxHeader& kh, const 
                                                      : std::string(" by our quick transfer (") + (qxState == rcgive::kQoSent ? "sent, waiting for its answer"
                                                                                                                              : "recorded, not sent yet")
                                                        + "; itemQuick hold[held]=" + N(g_qx[kQxRowHeld]) + ")")
+                       + ((c == coopbrec::kBlvHoldAfterRequest && qxAwait != 0)
+                              ? std::string(" by our quick transfer (answered; this record does not show its change yet - it waits for one that"
+                                            " does, at most ") + N((long long)rcgive::kQoAwaitGraceMs) + " ms after the answer; itemQuick8 awaitHeld="
+                                + N(g_qx[kQxAwaitHeld]) + ")"
+                              : std::string())
                        + " (this game's box is gen=" + N((long long)(w.haveMine != 0 ? w.mineGen : 0u)) + "; boxLiveHeld=" + N(g_blvHeld) + ")");
         }
         return 0;

@@ -9695,6 +9695,58 @@ void t_inv049_pack_and_hold()
         /* a box we merely mirror, nothing in flight: applies as now */
         if (BoxLiveChoice(1, 41u, 42u, QuickRowHolds(kQoFree, 0, 0u), 0, 0, BoxLiveAfterRequest(0, 42u, 0u, 0u), 0) != kBlvApply) Fail("hold: nothing open - applies");
     }
+    /* 5. eighth pass: the hold ends on the RECORD, not on the answer (QuickAnsweredNext / QuickRecordShows / QuickAwaitEnd) */
+    {
+        /* answered: a yes waits for the record; every request refused ends at the answer; a lapse (neither) waits too */
+        if (QuickAnsweredNext(1, 0) != kQoAwait || QuickAnsweredNext(1, 1) != kQoAwait || QuickAnsweredNext(0, 0) != kQoAwait)
+            Fail("await: an answered row with a yes (or only a lapse) waits for the record");
+        if (QuickAnsweredNext(0, 1) != kQoFree || QuickAnsweredNext(0, 3) != kQoFree) Fail("await: every request refused - ends at the answer");
+        if (QuickRowHolds(kQoAwait, 0, 100u) != 0 || QuickRowHolds(kQoAwait, 1, 100u) != 0) Fail("await: not request-open (held=after-request instead)");
+        /* the log: the box held 5 of '580-gamedata.base' (record gen 70), we gave 5 - the record must hold 10 */
+        if (QuickRecordShows(1, 1, 5, 5, 5) != 0) Fail("await: answered + record unchanged - does not show it");
+        if (QuickAwaitEnd(QuickRecordShows(1, 1, 5, 5, 5), 60u, 1400u) != kQoHolds) Fail("await: answered + record unchanged - still holds");
+        if (QuickRecordShows(1, 1, 5, 9, 5) != 0) Fail("await: a record with only part of the units does not show it");
+        if (QuickRecordShows(1, 1, 5, 10, 5) != 1 || QuickRecordShows(1, 1, 5, 12, 5) != 1) Fail("await: the record holds the units - shows it");
+        if (QuickAwaitEnd(QuickRecordShows(1, 1, 5, 10, 5), 1300u, 2700u) != kQoShown) Fail("await: answered + record shows the change - releases");
+        /* a take of 3 off 7: shown at 4 or below, never below 0 */
+        if (QuickRecordShows(0, 1, 7, 7, 3) != 0 || QuickRecordShows(0, 1, 7, 5, 3) != 0) Fail("await: a take not yet in the record");
+        if (QuickRecordShows(0, 1, 7, 4, 3) != 1 || QuickRecordShows(0, 1, 2, 0, 3) != 1) Fail("await: a take in the record (clamped at 0)");
+        /* nothing kept to compare with: the first record goes in (the old rule); nothing asked: nothing to wait for */
+        if (QuickRecordShows(1, 0, 0, 0, 5) != 1 || QuickRecordShows(1, 1, 5, 5, 0) != 1) Fail("await: no base / no units - the record goes in");
+        /* the grace: a change the writer refused outright (or never applies) does not hold the box for long */
+        if (QuickAwaitEnd(0, kQoAwaitGraceMs - 1u, 3000u) != kQoHolds) Fail("await: inside the grace - holds");
+        if (QuickAwaitEnd(0, kQoAwaitGraceMs, 5000u) != kQoGrace) Fail("await: answered + grace gone - releases");
+        if (QuickAwaitEnd(0, 100u, kQoSentCapMs) != kQoCapped || QuickAwaitEnd(1, 100u, kQoSentCapMs) != kQoCapped) Fail("await: the 15 s cap is absolute");
+        if (kQoAwaitGraceMs >= 10000u || kQoAwaitGraceMs == 0u) Fail("await: the grace stays under the request table's 10 s lapse");
+        /* the reaper keeps an awaiting row only inside the grace and the cap */
+        if (QuickRowLive(kQoAwait, 2000u, 100u) != 1 || QuickRowLive(kQoAwait, 2000u, kQoAwaitGraceMs) != 0 || QuickRowLive(kQoAwait, kQoSentCapMs, 0u) != 0)
+            Fail("await: the reaper's test");
+        if (QuickRowLive(kQoRecorded, kQoRecordedCapMs - 1u, 0u) != 1 || QuickRowLive(kQoSent, kQoSentCapMs, 0u) != 0 || QuickRowLive(kQoFree, 0u, 0u) != 0)
+            Fail("await: the reaper keeps the seventh pass's caps");
+        /* through the live apply: the log's 113.92 record (gen 71, still 5) arrives after the answer, above every generation kept while
+           the request was open (openGen 70) - the after-request rule alone lets it in (the vanish); the await holds it */
+        using namespace coopbrec;
+        const int after71 = BoxLiveAfterRequest(1, 71u, 70u, 60u);
+        if (after71 != 0) Fail("await: (the case) the after-request rule alone would let gen 71 in");
+        const int await71 = (QuickAwaitEnd(QuickRecordShows(1, 1, 5, 5, 5), 60u, 120u) == kQoHolds) ? 1 : 0;
+        if (BoxLiveChoice(1, 69u, 71u, 0, 0, 0, (after71 != 0 || await71 != 0) ? 1 : 0, 0) != kBlvHoldAfterRequest)
+            Fail("await: gen 71 without the item waits (held=after-request)");
+        /* 115.22: gen 72 with the item - shown, released, applied */
+        const int await72 = (QuickAwaitEnd(QuickRecordShows(1, 1, 5, 10, 5), 1300u, 1360u) == kQoHolds) ? 1 : 0;
+        if (await72 != 0 || BoxLiveChoice(1, 69u, 72u, 0, 0, 0, (BoxLiveAfterRequest(1, 72u, 70u, 1300u) != 0 || await72 != 0) ? 1 : 0, 0) != kBlvApply)
+            Fail("await: gen 72 with the item applies");
+    }
+    /* 6. eighth pass: the cell is not invented here (QuickCellRule) */
+    {
+        if (QuickCellRule(1, 1, 1, 1) != kQcShown) Fail("cell: a new object, not a pack, our copy current, copy made - shown at the named cell");
+        if (QuickCellRule(0, 1, 1, 1) != kQcRise) Fail("cell: units onto his stack - not shown (the writer builds its own stack)");
+        if (QuickCellRule(1, 0, 1, 1) != kQcPack) Fail("cell: a pack - not shown");
+        if (QuickCellRule(1, 1, 0, 1) != kQcBehind) Fail("cell: our copy behind the writer's newest record - not shown");
+        if (QuickCellRule(1, 1, 1, 0) != kQcNotMade) Fail("cell: no copy made or placed - not shown");
+        const int all[] = { kQcShown, kQcRise, kQcPack, kQcBehind, kQcNotMade };
+        for (int i = 0; i < 5; ++i) if (std::string(QuickCellName(all[i])) == "?") Fail("cell: every case has a name for its line");
+        if (std::string(QuickCellName(kQcShown)).find("names") == std::string::npos) Fail("cell: the shown case says the request's cell");
+    }
 }
 
 }   /* namespace suite */
