@@ -67512,10 +67512,10 @@ int BoxLiveApplyOne(const std::string& id, const coopbrec::BoxHeader& kh, const 
                                                                                                                              : "recorded, not sent yet")
                                                        + "; itemQuick hold[held]=" + N(g_qx[kQxRowHeld]) + ")")
                        + ((c == coopbrec::kBlvHoldAfterRequest && qxAwait != 0)
-                              ? std::string(" by our quick transfer (answered; this record does not show its change yet - it waits for one that"
-                                            " does - the whole ") + N((long long)rcgive::kQoSentCapMs) + " ms cap when every request was answered yes, "
-                                            " otherwise ") + N((long long)rcgive::kQoAwaitGraceMs) + " ms after the answer; itemQuick8 awaitHeld="
-                                + N(g_qx[kQxAwaitHeld]) + ")"
+                              ? (std::string(" by our quick transfer (answered; this record does not show its change yet - it waits for one that does")
+                                 + " - up to " + N((long long)rcgive::kQoSentCapMs) + " ms after the answer when every request was answered yes,"
+                                 + " otherwise " + N((long long)rcgive::kQoAwaitGraceMs) + " ms; itemQuick8 awaitHeld="
+                                 + N(g_qx[kQxAwaitHeld]) + ")")
                               : std::string())
                        + " (this game's box is gen=" + N((long long)(w.haveMine != 0 ? w.mineGen : 0u)) + "; boxLiveHeld=" + N(g_blvHeld) + ")");
         }
