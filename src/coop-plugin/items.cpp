@@ -4747,7 +4747,9 @@ void ItQxOpenSent(int h, unsigned int id, int units)
             for (int i = 0; i < kQoCap; ++i)
             {
                 const ItQxOpen& e = g_qxOpen[i];
-                if (i == h - 1 || (e.state != rcgive::kQoSent && e.state != rcgive::kQoAwait) || e.idN == 0) continue;
+                if (i == h - 1 || e.state != rcgive::kQoSent || e.idN == 0) continue;   /* only rows still unanswered: an answered
+               row is either in the kept record already (adding it again would double the expectation and stall this click
+               for the grace) or it is judged on its own; QuickRecordShows tolerates a record that shows more than asked */
                 if (std::strncmp(e.key, o.key, kBoxKeyCap) != 0 || std::strncmp(e.sid, o.sid, kSidCap) != 0) continue;
                 base += (e.give != 0) ? e.units : -e.units;
             }
@@ -4777,7 +4779,20 @@ void ItQxOpenAnswerNote(unsigned int id, int yes)
         ItQxOpen& o = g_qxOpen[i];
         if (o.state != rcgive::kQoSent && o.state != rcgive::kQoAwait) continue;
         for (int k = 0; k < o.idN; ++k)
-            if (o.ids[k] == id) { if (yes != 0) ++o.okN; else ++o.noN; return; }
+            if (o.ids[k] == id)
+            {
+                if (yes != 0) ++o.okN; else ++o.noN;
+                /* The row leaves kQoSent here, not at the next record: the grace clock runs from the
+                   answer, and a row the writer refused outright is freed at once instead of waiting for
+                   a record to notice it (otherwise its units sit in the next click's baseline and stall
+                   that click for the whole grace). */
+                if (o.okN + o.noN >= o.idN)
+                {
+                    if (rcgive::QuickAnsweredNext(o.okN, o.noN) == rcgive::kQoFree) { std::memset(&o, 0, sizeof(o)); ++g_qxOpenReaped; }
+                    else { o.state = rcgive::kQoAwait; o.awaitAt = (::GetTickCount() != 0) ? ::GetTickCount() : 1; }
+                }
+                return;
+            }
     }
 }
 /* eighth pass: one of the entry's gives is shown in the box at its named cell (ItQxShowInBox) */
