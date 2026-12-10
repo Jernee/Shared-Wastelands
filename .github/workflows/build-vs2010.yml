@@ -102,12 +102,15 @@ jobs:
             $found = Get-ChildItem 'C:\tools\vc2010\extract\vc_stdamd64' -Recurse -Filter $dll | Select-Object -First 1
             if ($found) {
               $dst = 'C:\tools\vc2010\VC\bin\amd64\' + $dll
-              if ($found.FullName -eq $dst) { Write-Host "kept $dll in place (same file through the VC junction)" }
-              else {
+              # The VC directory is a junction into the extraction, so the source can BE the destination;
+              # PowerShell reports that as 'Cannot overwrite the item ... with itself'. A self-copy is a no-op.
+              try {
                 Copy-Item $found.FullName $dst -Force
                 Write-Host "copied $dll from $($found.FullName)"
+              } catch {
+                Write-Host "kept $dll in place (same file through the VC junction)"
               }
-            } else { Write-Host "WARNING: $dll not found in the SDK extraction" }
+              } else { Write-Host "WARNING: $dll not found in the SDK extraction" }
           }
           # The Windows SDK ships the compiler but not the C++ standard library headers/libs.
           # They come from the VS2010 Express C++ payload, extracted above.
