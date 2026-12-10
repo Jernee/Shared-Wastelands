@@ -9796,7 +9796,9 @@ void t_t1047g_handover()
         {   /* the counts written straight into a stack (the split's undo, the take-one undo, the held path's shown units, the merged give's
                undo and, T-932 fold 4, its object put back into their square, an applied quantity) note their inventory beside the engine's markChanged; the box is read again before its change can
                leave: the hand-over decision, a refusal that hands it over, both applies. T-1266 fold 0: the tenth is the leftover removal's
-               lowered count (ItTakeLeftoverRemove) - a take's destination may be a box this game holds (T-164 211), so it is noted too */
+               lowered count (ItTakeLeftoverRemove) - a take's destination may be a box this game holds (T-164 211), so it is noted too.
+               inventory-049 eighth pass: the eleventh is ItQxBoxCopyPod's shown copy - a quick give is placed in the box this game
+               does not write, at the cell its own request names, and that write is noted like every other count put into a stack */
             size_t n = 0, at = 0;
             while ((at = items.find("markChanged(); ItGuardNoteInv(", at)) != std::string::npos) { ++n; ++at; }
             size_t n2 = 0;
@@ -9807,8 +9809,8 @@ void t_t1047g_handover()
             const size_t lf = items.find("static int ItTakeLeftoverRemove("), le = items.find("static int ItUndoEnding(");
             const size_t lw = (lf == std::string::npos) ? std::string::npos : items.find("if (ItWriteIntPod(at, kItemQuantity, live - units) != 0)", lf);
             const size_t lo = (lw == std::string::npos) ? std::string::npos : items.find("inv->markChanged(); ItGuardNoteInv(inv); inv->redrawPanel();", lw);
-            if (n != 10 || n2 != 2 || sp == std::string::npos || lo == std::string::npos || le == std::string::npos || lo > le)
-                Fail("t1047g: a count written straight into a box's stack under the guard is not noted for its journal (" + I((int)n) + " of 10)");
+            if (n != 11 || n2 != 2 || sp == std::string::npos || lo == std::string::npos || le == std::string::npos || lo > le)
+                Fail("t1047g: a count written straight into a box's stack under the guard is not noted for its journal (" + I((int)n) + " of 11)");
             const size_t pr = items.find("(void)BoxJrnReadAgain(id, w, 0);   /* the box as it is, before its change goes as asks */");
             const size_t ph = (pr == std::string::npos) ? std::string::npos : items.find("BoxJrnHandOver(id, w);", pr);
             const size_t tr = items.find("(void)BoxJrnReadAgain(it->first, w, 0);   /* the box as it is, before its change can go to another writer */");
