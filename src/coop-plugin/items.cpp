@@ -4803,14 +4803,22 @@ int ItRcGiveRowFor(const ItRcGiveArm* a, int* merge)
    first call took it), and a row whose source object is gone counts (the last unit left). 1 = open. MAIN THREAD (g_rcRow). */
 int ItRcRowOpenFor(const ItRcGiveArm* a)
 {
-    if (a->heldBox == 0 || a->shape == rcgive::kQsNotThisRoad || a->srcRead == 0 || a->dstRead == 0) return 0;
+    if (a->heldBox == 0 || a->shape == rcgive::kQsNotThisRoad) return 0;
+    /* A window that could not be read (a backpack) has no entry to compare - and that is exactly the
+       call this lookup exists for: the engine's follow-up after the click was recorded. Match the box
+       key alone then; comparing entries that were never read would make the pass dead in the plugin. */
+    const int unread = (a->srcRead == 0 || a->dstRead == 0) ? 1 : 0;
     const int give = (a->shape == rcgive::kQsGive) ? 1 : 0;
     for (int i = 0; i < kRcRowCap; ++i)
     {
         const ItRcGiveRow& r = g_rcRow[i];
-        if (r.used == 0 || r.net != 0 || r.heldBox == 0 || r.give != give) continue;
-        if (r.src.kind != a->src.kind || r.dst.kind != a->dst.kind || r.src.ch != a->src.ch || r.dst.ch != a->dst.ch
-            || r.src.box != a->src.box || r.dst.box != a->dst.box) continue;
+        if (r.used == 0 || r.net != 0 || r.heldBox == 0) continue;
+        if (unread == 0)
+        {
+            if (r.give != give) continue;
+            if (r.src.kind != a->src.kind || r.dst.kind != a->dst.kind || r.src.ch != a->src.ch || r.dst.ch != a->dst.ch
+                || r.src.box != a->src.box || r.dst.box != a->dst.box) continue;
+        }
         const char* const key = (r.src.kind == kKindBox) ? r.src.boxKey : r.dst.boxKey;
         if (std::strncmp(key, a->heldKey, kBoxKeyCap) != 0) continue;
         return 1;

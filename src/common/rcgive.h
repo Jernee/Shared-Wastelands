@@ -660,11 +660,10 @@ inline int ClickAct(int gate, int heldBox, int shape, int armed, int rowOpen)
 {
     if (gate == kQgGo) return kQaGo;
     if (heldBox == 0) return kQaRefuse;
-    if (shape == kQsUnreadSide)
-        return (rowOpen != 0) ? kQaPassRowOpen : kQaRefuse;   /* sixth pass: unknown is not "not ours".
-             An unreadable window is refused - unless a row for this click is already open, in which
-             case the call is the engine's follow-up for a click we recorded and the row carries it.
-             Refusing that one again is the fifth pass's "nothing moved" bug. */
+    /* sixth pass: kQsUnreadSide (a window not read - a backpack) is refused, and it is exactly here
+       that the engine's follow-up call arrives: the item is gone (armed 0) and a row for this click is
+       already open. The generic rule below lets that one through - refusing it cancels a transfer that
+       is already recorded (the fifth pass's "nothing moved"). An armed call is never a follow-up. */
     if (shape == kQsNotThisRoad) return kQaPassNotThisRoad;
     if (armed == 0 && rowOpen != 0) return kQaPassRowOpen;
     return kQaRefuse;

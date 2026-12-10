@@ -192,7 +192,9 @@ it untouched and unrecorded: a right-click between a backpack and his box was de
 | call | answer |
 |---|---|
 | a window unreadable (`srcRead=0` or `dstRead=0`, shape `kQsUnreadSide` = 3), his box in the other window (`heldBox=1`), **no row open** for this click | **refused** (`kQgUnreadSide`, counted `refused[unreadSide]`, on the `REFUSED` ERROR line) |
-| a window unreadable, his box in the other window, **a row is already open for this click** (`rowOpen=1`) | **passes** (`kQaPassRowOpen`). The click was recorded a millisecond earlier and that row carries it; refusing it cancels a transfer already on its way - the fifth pass's "nothing moved" bug. The rule is one: refused only when nothing carries the click |
+| a window unreadable, his box in the other window, **the item is gone (`armed=0`) and a row is already open for this click** (`rowOpen=1`) | **passes** (`kQaPassRowOpen`). That call is the engine's follow-up for a click recorded a millisecond earlier and the row carries it; refusing it cancels a transfer already on its way - the fifth pass's "nothing moved" bug. An `armed=1` call is a first attempt and is still refused |
+
+`ItRcRowOpenFor` matches a row when a side could not be read: the unreadable side has no entry to compare, so the box key alone is used. Without that, `rowOpen` would always be 0 for `kQsUnreadSide` and the pass above would be dead code in the plugin - the reviewer caught exactly that in the first cut of this rule.
 | a window unreadable, no box another game writes | **goes**, as before (upstream keeps what it did) |
 | both windows read, not this game's (both ours / neither ours) | **pass** (`pass: notThisRoad`), as in the fifth pass |
 | off the main thread | `heldBox` is never set there, so the old rule: a give or take refused (`kQgOffMain`), anything else goes. No call off the main thread is passed as a follow-up |

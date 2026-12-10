@@ -9504,9 +9504,10 @@ void t_inv049_quick_transfer()
         if (ClickAct(ClickGate(1, kQsUnreadSide, 0, 0, 1), 1, kQsUnreadSide, 0, 0) != kQaRefuse
             || ClickAct(ClickGate(1, kQsUnreadSide, 1, 1, 0), 1, kQsUnreadSide, 1, 0) != kQaRefuse)
             Fail("act: unreadable window, no row open - refused");
-        if (ClickAct(ClickGate(1, kQsUnreadSide, 0, 0, 1), 1, kQsUnreadSide, 0, 1) != kQaPassRowOpen
-            || ClickAct(ClickGate(1, kQsUnreadSide, 1, 1, 1), 1, kQsUnreadSide, 1, 1) != kQaPassRowOpen)
-            Fail("act: unreadable window but a row is open - passed (the row carries it)");
+        if (ClickAct(ClickGate(1, kQsUnreadSide, 0, 0, 1), 1, kQsUnreadSide, 0, 1) != kQaPassRowOpen)
+            Fail("act: unreadable window, item gone and a row open - passed (the follow-up call)");
+        if (ClickAct(ClickGate(1, kQsUnreadSide, 1, 1, 1), 1, kQsUnreadSide, 1, 1) != kQaRefuse)
+            Fail("act: unreadable window but an armed call is never a follow-up - refused");
         if (ClickGate(0, kQsUnreadSide, 0, 0, 1) != kQgGo || ClickGate(0, kQsUnreadSide, 0, 0, 0) != kQgGo
             || ClickAct(ClickGate(0, kQsUnreadSide, 0, 0, 1), 0, kQsUnreadSide, 0, 0) != kQaGo)
             Fail("act: unreadable window and no box another game writes - passes (upstream keeps what it did)");
