@@ -4687,7 +4687,14 @@ struct ItRcGiveArm { int armed; int refuseOffMain; int give; void* ourCh; unsign
 /* fourth pass: ...,takeRides,takeReask,takeStands - a take's box change that rode its take request (rcgive::TakeRemovalRides); take rows
    not a job whose box copy was re-read from its writer (kDbReask); take rows whose units stand on our character (kDbStands, ERROR). */
 const int kQxRecorded = 0, kQxRefNotThisRoad = 1, kQxRefUnread = 2, kQxRefFull = 3, kQxRefOffMain = 4, kQxNotJob = 5, kQxPutBack = 6,
-          kQxLost = 7, kQxEscaped = 8, kQxTakeRides = 9, kQxTakeReask = 10, kQxTakeStands = 11, kQxCount = 12;
+          kQxLost = 7, kQxEscaped = 8, kQxTakeRides = 9, kQxTakeReask = 10, kQxTakeStands = 11,
+          kQxPassNotThisRoad = 12, kQxPassRowOpen = 13, kQxCount = 14;
+/* fifth pass: itemQuick passed[notThisRoad,rowOpen] - calls on a box another game writes the gate said no to that passed through
+   untouched (rcgive::ClickAct): not this game's to move; the engine's follow-up call for a click already recorded. kQxRefNotThisRoad
+   is no longer counted (such a call passes). Their Info line: at most once a minute (g_qxPassLineAt). */
+DWORD g_qxPassLineAt = 0;
+int g_qxPassLineSaid = 0;
+const DWORD kQxPassLineMs = 60000;
 long long g_qx[kQxCount] = { 0 };
 long long g_qxLines = 0;
 long long g_qxErrLines[kQxCount] = { 0 };
@@ -4783,6 +4790,25 @@ int ItRcGiveRowFor(const ItRcGiveArm* a, int* merge)
     for (int i = 0; i < kRcRowCap; ++i) if (g_rcRow[i].used == 0) return i;
     return -1;
 }
+/* inventory-049 fifth pass: is a row already open for THIS click - a click's row (not the net's) on the same box another game writes,
+   the same shape, the same source and destination windows? The item is not part of the key (a follow-up call cannot read it: the
+   first call took it), and a row whose source object is gone counts (the last unit left). 1 = open. MAIN THREAD (g_rcRow). */
+int ItRcRowOpenFor(const ItRcGiveArm* a)
+{
+    if (a->heldBox == 0 || a->shape == rcgive::kQsNotThisRoad || a->srcRead == 0 || a->dstRead == 0) return 0;
+    const int give = (a->shape == rcgive::kQsGive) ? 1 : 0;
+    for (int i = 0; i < kRcRowCap; ++i)
+    {
+        const ItRcGiveRow& r = g_rcRow[i];
+        if (r.used == 0 || r.net != 0 || r.heldBox == 0 || r.give != give) continue;
+        if (r.src.kind != a->src.kind || r.dst.kind != a->dst.kind || r.src.ch != a->src.ch || r.dst.ch != a->dst.ch
+            || r.src.box != a->src.box || r.dst.box != a->dst.box) continue;
+        const char* const key = (r.src.kind == kKindBox) ? r.src.boxKey : r.dst.boxKey;
+        if (std::strncmp(key, a->heldKey, kBoxKeyCap) != 0) continue;
+        return 1;
+    }
+    return 0;
+}
 void ItRcGiveEnd(const ItRcGiveArm* a, int result)
 {
     if (a->armed == 0) return;
@@ -4859,9 +4885,26 @@ int* detour_rclickTrade(void* gui, int* ret, const void* sectionStr, int x, int 
         int rgMerge = 0;
         const int rowFree = (rg.armed != 0 && ItRcGiveRowFor(&rg, &rgMerge) >= 0) ? 1 : 0;
         const int gate = (rg.refuseOffMain != 0) ? rcgive::kQgOffMain : rcgive::ClickGate(rg.heldBox, rg.shape, rg.armed, rowFree, ItOnMainThread());
-        if (gate != rcgive::kQgGo)
+        /* fifth pass: the row lookup only on the main thread (g_rcRow is main-thread; heldBox is only ever set there) */
+        const int rowOpen = (gate != rcgive::kQgGo && rg.heldBox != 0 && ItOnMainThread() != 0) ? ItRcRowOpenFor(&rg) : 0;
+        const int act = rcgive::ClickAct(gate, rg.heldBox, rg.shape, rg.armed, rowOpen);
+        if (act == rcgive::kQaPassNotThisRoad || act == rcgive::kQaPassRowOpen)
+        {   /* fifth pass: not a first attempt this game must stop - the original runs below, the result stays upstream's */
+            ++g_qx[(act == rcgive::kQaPassNotThisRoad) ? kQxPassNotThisRoad : kQxPassRowOpen];
+            const DWORD now = ::GetTickCount();
+            if (g_qxPassLineSaid == 0 || (DWORD)(now - g_qxPassLineAt) >= kQxPassLineMs)
+            {
+                g_qxPassLineSaid = 1; g_qxPassLineAt = now;
+                DebugLog("[ITEMS] quick transfer on box '" + std::string(rg.heldKey) + "' (another game writes it) " + rcgive::ClickActName(act)
+                         + " - the gate said '" + rcgive::ClickGateName(gate) + "', the call runs untouched [windows read src=" + N((long long)rg.srcRead)
+                         + " dst=" + N((long long)rg.dstRead) + " shape=" + N((long long)rg.shape) + " armed=" + N((long long)rg.armed)
+                         + " rowFree=" + N((long long)rowFree) + " rowOpen=" + N((long long)rowOpen) + "] (itemQuick passed[notThisRoad,rowOpen]="
+                         + N(g_qx[kQxPassNotThisRoad]) + "," + N(g_qx[kQxPassRowOpen]) + "; at most one such line a minute)");
+            }
+        }
+        else if (act == rcgive::kQaRefuse)
         {   /* off the main thread, or no row is left to record this click: it could not be paired, so it is refused before the engine
-               moves anything. inventory-049: on a box another game writes, any click that cannot be recorded is refused too */
+               moves anything. inventory-049: on a box another game writes, a first attempt that cannot be recorded is refused too */
             if (gate == rcgive::kQgOffMain || gate == rcgive::kQgRowFull) ++g_rcGiveN[(gate == rcgive::kQgOffMain) ? kRcRefusedOffMain : kRcRefusedFull];
             if (rg.heldBox != 0)
             {
@@ -42601,10 +42644,11 @@ std::string ItemsDetail()
          + N(g_rcGiveN[kRcNetJobRefused]) + "," + N(g_rcGiveN[kRcNetSourceCap]) + "," + N(g_rcGiveN[kRcNetNotCharacter]) + ","
          + N(g_rcGiveN[kRcNetBack]) + "," + N(g_rcGiveN[kRcNetFull]) + "," + N(g_rcGiveN[kRcNetLinesCapped]) + "," + N(g_rcGiveN[kRcNetSplit])
          + "," + N(g_rcGiveN[kRcNetLetGo]) + "," + N(g_rcGiveN[kRcNetLetGoBack])
-         + " itemQuick[recorded,refusedNotThisRoad,refusedUnread,refusedFull,refusedOffMain,rowsNotJob,putBack,lost,escaped,takeRides,takeReask,takeStands]="   /* inventory-049 */
+         + " itemQuick[recorded,refusedNotThisRoad,refusedUnread,refusedFull,refusedOffMain,rowsNotJob,putBack,lost,escaped,takeRides,takeReask,takeStands,passedNotThisRoad,passedRowOpen]="   /* inventory-049 (fifth pass: passed) */
          + N(g_qx[kQxRecorded]) + "," + N(g_qx[kQxRefNotThisRoad]) + "," + N(g_qx[kQxRefUnread]) + "," + N(g_qx[kQxRefFull]) + ","
          + N(g_qx[kQxRefOffMain]) + "," + N(g_qx[kQxNotJob]) + "," + N(g_qx[kQxPutBack]) + "," + N(g_qx[kQxLost]) + "," + N(g_qx[kQxEscaped])
          + "," + N(g_qx[kQxTakeRides]) + "," + N(g_qx[kQxTakeReask]) + "," + N(g_qx[kQxTakeStands])
+         + "," + N(g_qx[kQxPassNotThisRoad]) + "," + N(g_qx[kQxPassRowOpen])
          + " itemOwner2[unresolvedDeferred,notebookRefused,single,recordSlot,unknown,handbackAsked,handbackDeferred,handbackAnswered,handbackEndedNoAnswer,handbackServed]="
          + N(g_ownUnresolvedDeferred) + "," + N(g_ownNotebookRefused) + "," + N(g_ownSingle) + "," + N(g_ownRecordSlot) + ","
          + N(g_ownUnknown) + "," + N(g_handbackAsked) + "," + N(g_handbackDeferred) + "," + N(g_handbackAnswered) + ","

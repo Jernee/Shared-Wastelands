@@ -627,6 +627,31 @@ inline const char* ClickGateName(int g)
                                  " game does not run: nothing of it is this game's to move)"
          : g == kQgUnread ? "the clicked item could not be read (its section, cell, count or record)" : "?";
 }
+/* inventory-049 fifth pass: WHAT THE DETOUR DOES WITH A GATE THAT SAID NO. A refusal sets the engine's refusal result, and the engine
+   takes that as "the trade failed": a refused call right after a recorded one aborts the recorded click. So on a box another game
+   writes, only a FIRST attempt that cannot be recorded is refused; every other call passes through untouched (the original runs, the
+   result is upstream's):
+     kQaPassNotThisRoad - neither a give nor a take of this game's: nothing of the click is this game's to move;
+     kQaPassRowOpen     - the item could not be read (armed 0) and a row is already open for this click (rowOpen: the same box, shape
+                          and windows - not the item, which the first call took): the engine's follow-up call for a recorded click.
+                          It passes whatever else the gate said (off the main thread, no row left);
+     kQaRefuse          - anything else the gate refused: the unrecordable first attempt (and, for a box this game or nobody writes,
+                          the two old refusals, unchanged).
+   A call whose item WAS read (armed 1) names something it would move, so it is a first attempt even when a row is open: its row
+   full (the 33rd unit of a Shift+Right-Click) is still refused. */
+const int kQaGo = 0, kQaRefuse = 1, kQaPassNotThisRoad = 2, kQaPassRowOpen = 3;
+inline int ClickAct(int gate, int heldBox, int shape, int armed, int rowOpen)
+{
+    if (gate == kQgGo) return kQaGo;
+    if (heldBox == 0) return kQaRefuse;
+    if (shape == kQsNotThisRoad) return kQaPassNotThisRoad;
+    if (armed == 0 && rowOpen != 0) return kQaPassRowOpen;
+    return kQaRefuse;
+}
+inline const char* ClickActName(int a)
+{
+    return a == kQaGo ? "go" : a == kQaRefuse ? "refuse" : a == kQaPassNotThisRoad ? "pass: notThisRoad" : a == kQaPassRowOpen ? "pass: row already open" : "?";
+}
 
 /* A RECORDED CLICK THAT DID NOT BECOME A JOB at the drain, on a box another game writes (heldBox). give: a GIVE; dstSeen: any change
    rang in the destination inside the row's window, claimed by another road or not; srcStill: the source stack is still the object in

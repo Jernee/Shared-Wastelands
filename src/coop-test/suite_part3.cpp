@@ -9448,7 +9448,7 @@ void t_inv049_quick_transfer()
     {
         using namespace rcgive;
         if (ClickGate(1, kQsGive, 1, 1, 1) != kQgGo || ClickGate(1, kQsTake, 1, 1, 1) != kQgGo) Fail("gate: a recorded click on their box goes");
-        if (ClickGate(1, kQsNotThisRoad, 0, 0, 1) != kQgNotThisRoad) Fail("gate: their box and a character this game does not run - refused");
+        if (ClickGate(1, kQsNotThisRoad, 0, 0, 1) != kQgNotThisRoad) Fail("gate: their box and a character this game does not run - not this road (the detour passes it, ClickAct)");
         if (ClickGate(1, kQsGive, 0, 0, 1) != kQgUnread) Fail("gate: the item could not be read - refused");
         if (ClickGate(1, kQsGive, 1, 0, 1) != kQgRowFull) Fail("gate: no row left - refused");
         if (ClickGate(1, kQsGive, 1, 1, 0) != kQgOffMain || ClickGate(1, kQsNotThisRoad, 0, 0, 0) != kQgOffMain) Fail("gate: off the main thread - refused");
@@ -9459,6 +9459,38 @@ void t_inv049_quick_transfer()
         /* the row cap is the gate's: the 33rd unit of one Shift+Right-Click finds its row full */
         if (RowFull(32, 32) != 1 || ClickGate(1, kQsGive, 1, RowFull(32, 32) != 0 ? 0 : 1, 1) != kQgRowFull) Fail("gate: the 33rd unit is refused");
         if (std::string(ClickGateName(kQgUnread)).find("could not be read") == std::string::npos) Fail("gate: the refusal says why");
+    }
+    /* 3b. fifth pass: what the detour does with a gate that said no (ClickAct) - only an unrecordable FIRST attempt is refused */
+    {
+        using namespace rcgive;
+        /* shape not ours: pass, never refuse - whatever the gate said, on or off the main thread */
+        if (ClickAct(ClickGate(1, kQsNotThisRoad, 0, 0, 1), 1, kQsNotThisRoad, 0, 0) != kQaPassNotThisRoad
+            || ClickAct(ClickGate(1, kQsNotThisRoad, 0, 0, 0), 1, kQsNotThisRoad, 0, 0) != kQaPassNotThisRoad
+            || ClickAct(ClickGate(1, kQsNotThisRoad, 1, 1, 1), 1, kQsNotThisRoad, 1, 1) == kQaRefuse)
+            Fail("act: not this road - passes, never refused");
+        /* armed 0 with a row already open for the same click: the engine's follow-up call - pass */
+        if (ClickAct(ClickGate(1, kQsTake, 0, 0, 1), 1, kQsTake, 0, 1) != kQaPassRowOpen
+            || ClickAct(ClickGate(1, kQsGive, 0, 0, 1), 1, kQsGive, 0, 1) != kQaPassRowOpen)
+            Fail("act: a follow-up call for a recorded click - passes");
+        /* armed 0, no row, their box, a give or a take: the unrecordable first attempt - refused */
+        if (ClickAct(ClickGate(1, kQsTake, 0, 0, 1), 1, kQsTake, 0, 0) != kQaRefuse
+            || ClickAct(ClickGate(1, kQsGive, 0, 0, 1), 1, kQsGive, 0, 0) != kQaRefuse)
+            Fail("act: an unrecordable first attempt - refused");
+        /* off the main thread / no row left, on a follow-up call for an open row: pass */
+        if (ClickAct(ClickGate(1, kQsGive, 0, 0, 0), 1, kQsGive, 0, 1) != kQaPassRowOpen
+            || ClickAct(kQgRowFull, 1, kQsTake, 0, 1) != kQaPassRowOpen)
+            Fail("act: off main / full on a follow-up call - passes");
+        /* ... but as a first attempt: refused, as before (and a read item whose row is full - the 33rd unit - is a first attempt) */
+        if (ClickAct(ClickGate(1, kQsGive, 1, 1, 0), 1, kQsGive, 1, 0) != kQaRefuse || ClickAct(ClickGate(1, kQsGive, 1, 0, 1), 1, kQsGive, 1, 0) != kQaRefuse
+            || ClickAct(ClickGate(1, kQsGive, 1, 0, 1), 1, kQsGive, 1, 1) != kQaRefuse)
+            Fail("act: off main / full on a first attempt - refused");
+        /* a recorded click goes; a box this game (or nobody) writes keeps the old rule (no pass) */
+        if (ClickAct(ClickGate(1, kQsGive, 1, 1, 1), 1, kQsGive, 1, 1) != kQaGo || ClickAct(ClickGate(0, kQsGive, 0, 0, 1), 0, kQsGive, 0, 0) != kQaGo)
+            Fail("act: a recorded click / an unrecorded click elsewhere goes");
+        if (ClickAct(ClickGate(0, kQsGive, 1, 0, 1), 0, kQsGive, 1, 1) != kQaRefuse || ClickAct(ClickGate(0, kQsGive, 1, 1, 0), 0, kQsGive, 1, 1) != kQaRefuse)
+            Fail("act: unchanged - the two old refusals elsewhere");
+        if (std::string(ClickActName(kQaPassRowOpen)) != "pass: row already open" || std::string(ClickActName(kQaPassNotThisRoad)) != "pass: notThisRoad")
+            Fail("act: the pass line says which branch ran");
     }
     /* 4. a request that cannot be formed is put back, never left standing */
     {
