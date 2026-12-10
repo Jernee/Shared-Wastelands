@@ -31568,6 +31568,15 @@ int ItQxAwaitHolds(const std::string& key, const std::vector<cooppar::ParityItem
             if (items[k].baseSid == o.sid) rec += (items[k].quantity > 0) ? items[k].quantity : 1;
         const int shows = rcgive::QuickRecordShows(o.give, o.baseHave, o.baseUnits, rec, o.units);
         const unsigned int age = (unsigned int)(now - o.at);
+        /* inventory-049 diagnostic: when a record does NOT show the change, print what was compared. The
+           live log rate-limits the box lines, so without this the next test cannot say whether the writer
+           applied 1 unit or 3, or which baseline was used. */
+        if (shows == 0 && ItQxSay() != 0)
+            DebugLog("[ITEMS] quick transfer hold: box '" + std::string(o.key) + "' sid '" + std::string(o.sid)
+                     + "': a " + std::string(o.give != 0 ? "give" : "take") + " of " + N((long long)o.units)
+                     + ", baseline " + N(o.baseUnits) + " (read=" + N((long long)o.baseHave) + "), record of this sid now "
+                     + N(rec) + " -> does not show it yet, answered " + N((long long)((now - o.awaitAt)))
+                     + " ms ago (itemQuick holdSay=" + N(g_qx[kQxAwaitHeld]) + ")");
         const int end = rcgive::QuickAwaitEnd(shows, (unsigned int)(now - o.awaitAt), age);
         if (end == rcgive::kQoHolds) { holds = 1; continue; }
         ItQxAwaitEnd(i + 1, end, age);
