@@ -4739,7 +4739,9 @@ void ItQxOpenSettle(int h)
     if (g_qxOpen[h - 1].state == rcgive::kQoRecorded) ItQxOpenEnd(h, "the row's job sent no request (its units took the back road, or nothing was paired)");
 }
 void ItQxOpenClearAll() { for (int i = 0; i < kQoCap; ++i) g_qxOpen[i].state = rcgive::kQoFree; }
-int ItQxOpenOn(const std::string& key, int* stateOut);   /* defined below g_pend (the answer is a request gone from it) */
+/* ItQxOpenOn is defined below, in namespace coop - every call is after it. A declaration here would
+   sit in this file's anonymous namespace and name a different function, which is what made the three
+   calls below ambiguous (MSVC C2668) in the first VS2010 build. */
 /* rcGive[rows,give,take,pieces,back,backFailed,refusedFull,none,notMoved,fellBack,ground,refusedOffMain,flushed,unitsLeft]: rows
    recorded; rows given / taken through the other game; pieces asked; rows whose units took the back road; back-road steps that failed
    (logged ERROR); clicks refused for want of a row (or a full row); rows that were not this road (everything as before); calls that
