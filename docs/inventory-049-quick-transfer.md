@@ -570,3 +570,20 @@ the answer until the record lands:
 **REPORT token (eighth pass):** `itemQuick8[awaitHeld,awaitShown,awaitGrace,awaitRefused,cellShown,cellNotShown,cellRemoved,cellKept]`.
 We want `awaitShown` and `cellShown` > 0 after deposits, and `awaitGrace` = 0. `cellRemoved` > 0 only after a refused or lapsed
 give.
+
+## Deferred: where a shift+right-click's remainder lands (player decision)
+
+A shift+right-click of N units arrives as more than one move, all planned against the box's layout at
+the instant of the click: the units that fill an existing partial stack, and the remainder in a cell that
+was free *before* that fill merged. So on the writer's screen a new stack lands and then merges into the
+existing one, and the remainder sits one slot later than the first free cell after the merge.
+
+A plain right-click never shows this: each unit is its own click, planned against a layout that has
+already caught up.
+
+The merge itself is correct and the remainder lands in a valid free cell. Fixing the cell would mean
+deferring the remainder's request until the merge is answered and the layout re-read, then overriding
+the cell the engine chose - the most invasive change in this work, against a row model built on one
+shift-click being one row. Deferred by the player's decision, not forgotten. The log line that shows a
+click in this state is `not shown: this game's copy is behind the writer's newest record (the cell was
+chosen on an older layout)`.
