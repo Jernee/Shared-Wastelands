@@ -9719,9 +9719,11 @@ void t_inv049_pack_and_hold()
         if (QuickAwaitEnd(0, 1, 100u, kQoSentCapMs) != kQoCapped || QuickAwaitEnd(1, 1, 100u, kQoSentCapMs) != kQoCapped) Fail("await: the 15 s cap is absolute");
         if (kQoAwaitGraceMs >= 10000u || kQoAwaitGraceMs == 0u) Fail("await: the grace stays under the request table's 10 s lapse");
         /* the reaper keeps an awaiting row only inside the grace and the cap */
-        if (QuickRowLive(kQoAwait, 2000u, 100u) != 1 || QuickRowLive(kQoAwait, 2000u, kQoAwaitGraceMs) != 0 || QuickRowLive(kQoAwait, kQoSentCapMs, 0u) != 0)
+        if (QuickRowLive(kQoAwait, 1, 2000u, kQoAwaitGraceMs) != 1 || QuickRowLive(kQoAwait, 1, kQoSentCapMs, 0u) != 0)
+            Fail("await: an all-yes row is not cut at the grace, by the hold or by the sweep");
+        if (QuickRowLive(kQoAwait, 0, 2000u, 100u) != 1 || QuickRowLive(kQoAwait, 0, 2000u, kQoAwaitGraceMs) != 0 || QuickRowLive(kQoAwait, 0, kQoSentCapMs, 0u) != 0)
             Fail("await: the reaper's test");
-        if (QuickRowLive(kQoRecorded, kQoRecordedCapMs - 1u, 0u) != 1 || QuickRowLive(kQoSent, kQoSentCapMs, 0u) != 0 || QuickRowLive(kQoFree, 0u, 0u) != 0)
+        if (QuickRowLive(kQoRecorded, 0, kQoRecordedCapMs - 1u, 0u) != 1 || QuickRowLive(kQoSent, 0, kQoSentCapMs, 0u) != 0 || QuickRowLive(kQoFree, 0, 0u, 0u) != 0)
             Fail("await: the reaper keeps the seventh pass's caps");
         /* through the live apply: the log's 113.92 record (gen 71, still 5) arrives after the answer, above every generation kept while
            the request was open (openGen 70) - the after-request rule alone lets it in (the vanish); the await holds it */

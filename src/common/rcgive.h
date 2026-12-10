@@ -780,11 +780,13 @@ inline int QuickAnsweredNext(int answeredOk, int answeredNo)
     return (answeredNo > 0 && answeredOk == 0) ? kQoFree : kQoAwait;
 }
 /* 1 = an entry in `state`, `ageMs` old (since the click), `awaitMs` since its answer, is still live (the reaper's test) */
-inline int QuickRowLive(int state, unsigned int ageMs, unsigned int awaitMs)
+inline int QuickRowLive(int state, int allYes, unsigned int ageMs, unsigned int awaitMs)
 {
     if (state == kQoRecorded) return (ageMs < kQoRecordedCapMs) ? 1 : 0;
     if (state == kQoSent) return (ageMs < kQoSentCapMs) ? 1 : 0;
-    if (state == kQoAwait) return (ageMs < kQoSentCapMs && awaitMs < kQoAwaitGraceMs) ? 1 : 0;
+    /* ninth pass: the sweep must not cut an all-yes row at the grace either, or it reaps the very row
+       the hold is waiting on (the fix would be dead the moment a new click swept the table) */
+    if (state == kQoAwait) return (ageMs < kQoSentCapMs && (allYes != 0 || awaitMs < kQoAwaitGraceMs)) ? 1 : 0;
     return 0;
 }
 

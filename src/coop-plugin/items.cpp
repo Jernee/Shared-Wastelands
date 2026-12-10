@@ -4698,7 +4698,8 @@ int ItQxOpenNew(const char* key, int give, const char* sid)
             if (o.state == rcgive::kQoFree) continue;
             const unsigned int age = (unsigned int)(nowMs - o.at);
             const unsigned int awaitAge = (o.state == rcgive::kQoAwait) ? (unsigned int)(nowMs - o.awaitAt) : 0u;
-            if (rcgive::QuickRowLive(o.state, age, awaitAge) == 0) { std::memset(&o, 0, sizeof(o)); ++g_qxOpenReaped; }
+            const int allYes = (o.okN > 0 && o.noN == 0) ? 1 : 0;
+            if (rcgive::QuickRowLive(o.state, allYes, age, awaitAge) == 0) { std::memset(&o, 0, sizeof(o)); ++g_qxOpenReaped; }
         }
     }
     for (int i = 0; i < kQoCap; ++i)
@@ -4773,7 +4774,11 @@ void ItQxOpenClearAll() { for (int i = 0; i < kQoCap; ++i) g_qxOpen[i].state = r
    requests were all refused ends at its answer (rcgive::QuickAnsweredNext); a yes makes it wait for the writer's record. MAIN THREAD. */
 void ItQxOpenAnswerNote(unsigned int id, int yes)
 {
-    if (id == 0u || yes < 0) return;
+    /* ninth pass: a LAPSE (yes < 0) is not a yes. It used to be ignored, so a row with one yes and one
+       lapsed request looked all-yes and held the box for the whole cap: the lapse asked units that no
+       record will ever show. Counted as a refusal, the grace bounds it to 4 s. */
+    if (id == 0u) return;
+    const int answered = (yes > 0) ? 1 : 0;
     for (int i = 0; i < kQoCap; ++i)
     {
         ItQxOpen& o = g_qxOpen[i];
@@ -4781,7 +4786,7 @@ void ItQxOpenAnswerNote(unsigned int id, int yes)
         for (int k = 0; k < o.idN; ++k)
             if (o.ids[k] == id)
             {
-                if (yes != 0) ++o.okN; else ++o.noN;
+                if (answered != 0) ++o.okN; else ++o.noN;
                 /* The row leaves kQoSent here, not at the next record: the grace clock runs from the
                    answer, and a row the writer refused outright is freed at once instead of waiting for
                    a record to notice it (otherwise its units sit in the next click's baseline and stall
@@ -67508,7 +67513,8 @@ int BoxLiveApplyOne(const std::string& id, const coopbrec::BoxHeader& kh, const 
                                                        + "; itemQuick hold[held]=" + N(g_qx[kQxRowHeld]) + ")")
                        + ((c == coopbrec::kBlvHoldAfterRequest && qxAwait != 0)
                               ? std::string(" by our quick transfer (answered; this record does not show its change yet - it waits for one that"
-                                            " does, at most ") + N((long long)rcgive::kQoAwaitGraceMs) + " ms after the answer; itemQuick8 awaitHeld="
+                                            " does - the whole ") + N((long long)rcgive::kQoSentCapMs) + " ms cap when every request was answered yes, "
+                                            " otherwise ") + N((long long)rcgive::kQoAwaitGraceMs) + " ms after the answer; itemQuick8 awaitHeld="
                                 + N(g_qx[kQxAwaitHeld]) + ")"
                               : std::string())
                        + " (this game's box is gen=" + N((long long)(w.haveMine != 0 ? w.mineGen : 0u)) + "; boxLiveHeld=" + N(g_blvHeld) + ")");
