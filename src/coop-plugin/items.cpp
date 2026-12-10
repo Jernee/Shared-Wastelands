@@ -4810,6 +4810,20 @@ void ItQxOpenAnswerNote(unsigned int id, int yes)
 }
 /* eighth pass: one of the entry's gives is shown in the box at its named cell (ItQxShowInBox) */
 void ItQxOpenShownNote(int h) { if (h > 0 && h <= kQoCap && g_qxOpen[h - 1].state != rcgive::kQoFree) ++g_qxOpen[h - 1].shownN; }
+/* inventory-049 twelfth pass: 1 = an open quick transfer on this box still has a copy ON SCREEN. A parity ask
+   can replace the box's contents, so one must not go out while any row of ours is showing something there -
+   not just the row that is settling. MAIN THREAD (g_qxOpen). */
+int ItQxBoxShowsCopy(const char* key)
+{
+    if (key == 0 || key[0] == 0) return 0;
+    for (int i = 0; i < kQoCap; ++i)
+    {
+        const ItQxOpen& o = g_qxOpen[i];
+        if (o.state == rcgive::kQoFree || o.shownN <= 0) continue;
+        if (std::strncmp(o.key, key, kBoxKeyCap) == 0) return 1;
+    }
+    return 0;
+}
 /* ItQxOpenOn is defined below, in namespace coop - every call is after it. A declaration here would
    sit in this file's anonymous namespace and name a different function, which is what made the three
    calls below ambiguous (MSVC C2668) in the first VS2010 build. */
@@ -15813,15 +15827,17 @@ void ItShowSettle(ItPending& p, int ok, int ourHalfDone, int lapsed)
     /* inventory-049 eighth pass: the quick transfer's in-flight entry learns the answer (yes / refused; a lapse is neither), and a give shown
        in his box at its named cell is left to the writer's record on a yes, taken out again on anything else - before the escrow settles */
     if (p.ghostIsBox != 0) ItQxOpenAnswerNote(p.id, (lapsed != 0) ? -1 : (ok != 0 && ourHalfDone != 0) ? 1 : 0);
-    /* eleventh pass: A SUCCESSFUL BOX TRANSFER RE-ASKS TOO. Refusals and lapses always re-asked, so a failed
+    /* inventory-049 twelfth pass: A SUCCESSFUL BOX TRANSFER RE-ASKS TOO. Refusals and lapses always re-asked, so a failed
        move left this game with a fresh copy; a successful one did not, so while the player kept clicking the
        copy drifted behind the writer's layout. The next click then chose a cell the writer had already taken,
        which is why a remainder landed in a later cell - and, the copy being stale, was not drawn locally at
-       all until his record arrived. One ask per settle keeps the layout current between clicks. */
-    /* Only when NOTHING of it is on screen (p.qxBoxObj == 0): an ask can replace the box's contents, and on a
-       shown copy that replace is the vanish this work exists to stop. A merge onto a stack, or a cell that
-       could not be taken, shows nothing - so refreshing there costs no flicker and fixes the next click. */
-    if (p.ghostIsBox != 0 && ok != 0 && ourHalfDone != 0 && lapsed == 0 && p.qxBoxObj == 0 && p.ghostBoxKey[0] != 0)
+       all until his record arrived. */
+    /* Only when NOTHING of ANY quick transfer is on screen on that box (this one's copy and every other open
+       row's): an ask can replace the box's contents, and that replace on a shown copy is the vanish this work
+       exists to stop. A merge onto a stack, or a cell that could not be taken, shows nothing - so refreshing
+       there costs no flicker and fixes the next click. */
+    if (p.ghostIsBox != 0 && ok != 0 && ourHalfDone != 0 && lapsed == 0 && p.qxBoxObj == 0
+        && ItQxBoxShowsCopy(p.ghostBoxKey) == 0 && p.ghostBoxKey[0] != 0)
         (void)ItParityAskOne(std::string(p.ghostBoxKey));
     if (p.qxBoxObj != 0)
         ItQxShowInBoxEnd(p, (p.showKind == coopshow::kShowGive
