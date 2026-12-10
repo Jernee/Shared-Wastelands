@@ -4798,7 +4798,7 @@ void ItQxOpenAnswerNote(unsigned int id, int yes)
                        game every take stalled (the writer's record lags by seconds, so 6 wanted 1 and never saw it)
                        and several takes in a row stacked their waits: the box froze for far longer than before.
                        The hold exists for a GIVE, whose units sit in escrow and would otherwise be invisible. */
-                    if (o.give == 0 || rcgive::QuickAnsweredNext(o.okN, o.noN) == rcgive::kQoFree)
+                    if (rcgive::QuickAnsweredNext(o.give, o.okN, o.noN) == rcgive::kQoFree)
                     { std::memset(&o, 0, sizeof(o)); ++g_qxOpenReaped; }
                     else { o.state = rcgive::kQoAwait; o.awaitAt = (::GetTickCount() != 0) ? ::GetTickCount() : 1; }
                 }
@@ -31532,7 +31532,7 @@ int ItQxOpenOn(const std::string& key, int* stateOut)
         if (end == rcgive::kQoAnswered)
         {
             ++g_qx[kQxRowAnswered];
-            if (rcgive::QuickAnsweredNext(o.okN, o.noN) == rcgive::kQoFree)
+            if (rcgive::QuickAnsweredNext(o.give, o.okN, o.noN) == rcgive::kQoFree)
             {   /* every request refused: the writer's record will not change for it - nothing to wait for */
                 ++g_qx[kQxAwaitRefused];
                 ItQxOpenEnd(i + 1, ("its request(s) were refused after " + N((long long)age) + " ms - nothing to wait for in the writer's record"

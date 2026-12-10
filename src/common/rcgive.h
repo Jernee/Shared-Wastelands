@@ -775,8 +775,13 @@ inline int QuickAwaitEnd(int recordShows, int allYes, unsigned int awaitMs, unsi
 }
 /* an answered row: answeredOk the requests answered yes, answeredNo those refused (a lapse counts neither). Every request refused:
    nothing will change in the writer's record, so the row ends now (kQoFree). Anything else waits for the record (kQoAwait). */
-inline int QuickAnsweredNext(int answeredOk, int answeredNo)
+inline int QuickAnsweredNext(int give, int answeredOk, int answeredNo)
 {
+    /* tenth pass: a TAKE ends at its answer - the units have already left this game's copy of the box, so a hold
+       keeps showing what has gone, and in game every take stalled (the writer's record lags seconds) and they
+       stacked. A GIVE still waits: its units sit in escrow and would be invisible. A row with nothing but
+       refusals ends too - no record will ever show its change. */
+    if (give == 0) return kQoFree;
     return (answeredNo > 0 && answeredOk == 0) ? kQoFree : kQoAwait;
 }
 /* 1 = an entry in `state`, `ageMs` old (since the click), `awaitMs` since its answer, is still live (the reaper's test) */
