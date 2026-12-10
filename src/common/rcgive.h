@@ -576,12 +576,21 @@ inline std::string BFacText(const BFac& f)
 
    The shape of a click: one side is one of this game's own characters, the other is not - a GIVE (our character is the source) or
    a TAKE (our character is the destination). Anything else is not this road. */
-const int kQsNotThisRoad = 0, kQsGive = 1, kQsTake = 2;
+/* inventory-049 sixth pass: kQsNotThisRoad means only "both windows were READ, and the click is not this game's". A window that could
+   not be read (ItRcSide 0: no inventory, an owner neither a character nor a building, an addressee neither a character nor a box -
+   a backpack's window) is kQsUnreadSide: unknown, never "not ours" (ClickShapeRead). */
+const int kQsNotThisRoad = 0, kQsGive = 1, kQsTake = 2, kQsUnreadSide = 3;
 inline int ClickShape(int srcOurs, int dstOurs)
 {
-    if (srcOurs == dstOurs) return kQsNotThisRoad;
+    if ((srcOurs != 0) == (dstOurs != 0)) return kQsNotThisRoad;
     return (srcOurs != 0) ? kQsGive : kQsTake;
 }
+inline int ClickShapeRead(int srcRead, int dstRead, int srcOurs, int dstOurs)
+{
+    if (srcRead == 0 || dstRead == 0) return kQsUnreadSide;
+    return ClickShape(srcOurs, dstOurs);
+}
+inline int ClickShapeIsRoad(int shape) { return (shape == kQsGive || shape == kQsTake) ? 1 : 0; }
 /* The request a recorded click becomes at the drain (ItRcGiveRun -> ItCrossTransfer, a drag's give / take road), per destination
    object: dir 1 a GIVE (the source is our character, the other game is asked to take the units into the box), 0 a TAKE (the box is
    the source, the other game is asked to hand the units over); srcOp 1 = the whole object left its source cell (the last unit), 3 =
@@ -593,7 +602,7 @@ inline QuickRequest QuickRequestOf(int shape, int gone, int now, int gain, int r
 {
     QuickRequest q;
     q.dir = (shape == kQsGive) ? 1 : 0;
-    q.road = (shape == kQsNotThisRoad || gain <= 0 || ready == 0) ? kPrNone : PieceRoad(q.dir, gone, now, gain);
+    q.road = (ClickShapeIsRoad(shape) == 0 || gain <= 0 || ready == 0) ? kPrNone : PieceRoad(q.dir, gone, now, gain);
     q.srcOp = (q.road == kPrSplit) ? 3 : 1;
     q.units = (q.road == kPrNone) ? 0 : gain;
     return q;
@@ -606,16 +615,20 @@ inline QuickRequest QuickRequestOf(int shape, int gone, int now, int gain, int r
    and the reason is returned. For a box this game or nobody writes, only the old two refusals apply, unchanged (off the main
    thread with a click of this road, no row left). For a box another game writes, a click that cannot be recorded is refused too: an
    unrecorded change there has no request form, so it would stay on this game's copy only. */
-const int kQgGo = 0, kQgOffMain = 1, kQgRowFull = 2, kQgNotThisRoad = 3, kQgUnread = 4;
+/* sixth pass: kQgUnreadSide - a box another game writes in one window and the other window could not be read (shape kQsUnreadSide):
+   whether the click is this game's to move is unknown, and an unrecorded change there is the dupe / loss, so it is refused. For a box
+   this game or nobody writes, an unread window is not this road (the click goes, as before). */
+const int kQgGo = 0, kQgOffMain = 1, kQgRowFull = 2, kQgNotThisRoad = 3, kQgUnread = 4, kQgUnreadSide = 5;
 inline int ClickGate(int heldBox, int shape, int armed, int rowFree, int onMain)
 {
-    const int road = (shape != kQsNotThisRoad) ? 1 : 0;
+    const int road = ClickShapeIsRoad(shape);
     if (heldBox == 0)
     {
         if (RefuseOffMain(road, onMain) != 0) return kQgOffMain;
         return (RefuseUnrecorded(armed, rowFree != 0 ? 0 : -1) != 0) ? kQgRowFull : kQgGo;
     }
     if (onMain == 0) return kQgOffMain;
+    if (shape == kQsUnreadSide) return kQgUnreadSide;
     if (road == 0) return kQgNotThisRoad;
     if (armed == 0) return kQgUnread;
     return (rowFree == 0) ? kQgRowFull : kQgGo;
@@ -625,13 +638,16 @@ inline const char* ClickGateName(int g)
     return g == kQgGo ? "go" : g == kQgOffMain ? "off the main thread" : g == kQgRowFull ? "no row left to record it"
          : g == kQgNotThisRoad ? "neither or both windows are this game's own characters (a box another game writes and a character this"
                                  " game does not run: nothing of it is this game's to move)"
-         : g == kQgUnread ? "the clicked item could not be read (its section, cell, count or record)" : "?";
+         : g == kQgUnread ? "the clicked item could not be read (its section, cell, count or record)"
+         : g == kQgUnreadSide ? "the other window could not be read (no inventory, or neither a character nor a box - e.g. a backpack):"
+                                " whether the click is this game's is unknown" : "?";
 }
 /* inventory-049 fifth pass: WHAT THE DETOUR DOES WITH A GATE THAT SAID NO. A refusal sets the engine's refusal result, and the engine
    takes that as "the trade failed": a refused call right after a recorded one aborts the recorded click. So on a box another game
    writes, only a FIRST attempt that cannot be recorded is refused; every other call passes through untouched (the original runs, the
    result is upstream's):
-     kQaPassNotThisRoad - neither a give nor a take of this game's: nothing of the click is this game's to move;
+     kQaPassNotThisRoad - both windows read, neither a give nor a take of this game's: nothing of the click is this game's to move
+                          (sixth pass: a window that could not be read, kQsUnreadSide, is refused instead - unknown is not "not ours");
      kQaPassRowOpen     - the item could not be read (armed 0) and a row is already open for this click (rowOpen: the same box, shape
                           and windows - not the item, which the first call took): the engine's follow-up call for a recorded click.
                           It passes whatever else the gate said (off the main thread, no row left);
@@ -644,6 +660,7 @@ inline int ClickAct(int gate, int heldBox, int shape, int armed, int rowOpen)
 {
     if (gate == kQgGo) return kQaGo;
     if (heldBox == 0) return kQaRefuse;
+    if (shape == kQsUnreadSide) return kQaRefuse;   /* sixth pass: unknown is not "not ours" - never a pass */
     if (shape == kQsNotThisRoad) return kQaPassNotThisRoad;
     if (armed == 0 && rowOpen != 0) return kQaPassRowOpen;
     return kQaRefuse;

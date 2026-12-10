@@ -9491,6 +9491,23 @@ void t_inv049_quick_transfer()
             Fail("act: unchanged - the two old refusals elsewhere");
         if (std::string(ClickActName(kQaPassRowOpen)) != "pass: row already open" || std::string(ClickActName(kQaPassNotThisRoad)) != "pass: notThisRoad")
             Fail("act: the pass line says which branch ran");
+        /* sixth pass: an unreadable window is not "not this road" - unknown, refused on his box, never passed */
+        if (ClickShapeRead(0, 1, 1, 0) != kQsUnreadSide || ClickShapeRead(1, 0, 0, 1) != kQsUnreadSide || ClickShapeRead(0, 0, 0, 0) != kQsUnreadSide)
+            Fail("shape: a window not read is kQsUnreadSide");
+        if (ClickShapeRead(1, 1, 0, 0) != kQsNotThisRoad || ClickShapeRead(1, 1, 1, 0) != kQsGive || ClickShapeRead(1, 1, 0, 1) != kQsTake)
+            Fail("shape: both windows read - ClickShape as before");
+        if (ClickShape(2, 1) != kQsNotThisRoad || ClickShape(0, 7) != kQsTake) Fail("shape: normalized booleans");
+        if (ClickGate(1, kQsUnreadSide, 0, 0, 1) != kQgUnreadSide) Fail("gate: unreadable window and his box - kQgUnreadSide");
+        if (ClickAct(ClickGate(1, kQsUnreadSide, 0, 0, 1), 1, kQsUnreadSide, 0, 0) != kQaRefuse
+            || ClickAct(ClickGate(1, kQsUnreadSide, 0, 0, 1), 1, kQsUnreadSide, 0, 1) != kQaRefuse
+            || ClickAct(ClickGate(1, kQsUnreadSide, 1, 1, 1), 1, kQsUnreadSide, 1, 1) != kQaRefuse)
+            Fail("act: unreadable window and his box - refused, never passed (unknown is not not-ours)");
+        if (ClickGate(0, kQsUnreadSide, 0, 0, 1) != kQgGo || ClickGate(0, kQsUnreadSide, 0, 0, 0) != kQgGo
+            || ClickAct(ClickGate(0, kQsUnreadSide, 0, 0, 1), 0, kQsUnreadSide, 0, 0) != kQaGo)
+            Fail("act: unreadable window and no box another game writes - passes (upstream keeps what it did)");
+        if (ClickAct(ClickGate(1, kQsNotThisRoad, 0, 0, 1), 1, kQsNotThisRoad, 0, 0) != kQaPassNotThisRoad)
+            Fail("act: both windows read, not this game's - passes as before");
+        if (QuickRequestOf(kQsUnreadSide, 0, 5, 5, 1).road != kPrNone) Fail("request: an unread window - no request");
     }
     /* 4. a request that cannot be formed is put back, never left standing */
     {

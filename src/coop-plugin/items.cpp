@@ -4688,12 +4688,18 @@ struct ItRcGiveArm { int armed; int refuseOffMain; int give; void* ourCh; unsign
    not a job whose box copy was re-read from its writer (kDbReask); take rows whose units stand on our character (kDbStands, ERROR). */
 const int kQxRecorded = 0, kQxRefNotThisRoad = 1, kQxRefUnread = 2, kQxRefFull = 3, kQxRefOffMain = 4, kQxNotJob = 5, kQxPutBack = 6,
           kQxLost = 7, kQxEscaped = 8, kQxTakeRides = 9, kQxTakeReask = 10, kQxTakeStands = 11,
-          kQxPassNotThisRoad = 12, kQxPassRowOpen = 13, kQxCount = 14;
+          kQxPassNotThisRoad = 12, kQxPassRowOpen = 13, kQxRefUnreadSide = 14, kQxUnknownBox = 15, kQxCount = 16;
 /* fifth pass: itemQuick passed[notThisRoad,rowOpen] - calls on a box another game writes the gate said no to that passed through
    untouched (rcgive::ClickAct): not this game's to move; the engine's follow-up call for a click already recorded. kQxRefNotThisRoad
    is no longer counted (such a call passes). Their Info line: at most once a minute (g_qxPassLineAt). */
-DWORD g_qxPassLineAt = 0;
-int g_qxPassLineSaid = 0;
+/* sixth pass: refused[unreadSide] - a box another game writes and a window that could not be read (rcgive::kQgUnreadSide), said on
+   the REFUSED line; unknownBox - a refusal with no box named (heldBox 0) while a window could not be read: its own ErrorLog line, at
+   most once a minute on its own timer (g_qxUnknownLineAt). Each pass kind has its own timer too (g_qxPassLineAt[0] notThisRoad, [1]
+   rowOpen), so one never silences the other. */
+DWORD g_qxPassLineAt[2] = { 0, 0 };
+int g_qxPassLineSaid[2] = { 0, 0 };
+DWORD g_qxUnknownLineAt = 0;
+int g_qxUnknownLineSaid = 0;
 const DWORD kQxPassLineMs = 60000;
 long long g_qx[kQxCount] = { 0 };
 long long g_qxLines = 0;
@@ -4741,7 +4747,9 @@ void ItRcGiveBegin(ItRcGiveArm* a, void* gui, const void* sectionStr, void* send
             a->heldKey[kBoxKeyCap - 1] = 0;
         }
     }
-    if (a->srcRead == 0 || a->dstRead == 0) return;
+    /* sixth pass: a window that could not be read is not "not this road" - it is unknown (rcgive::kQsUnreadSide; ClickGate refuses it
+       on a box another game writes, lets it go elsewhere) */
+    if (a->srcRead == 0 || a->dstRead == 0) { a->shape = rcgive::ClickShapeRead(a->srcRead, a->dstRead, 0, 0); return; }
     const unsigned int su = ItRcUidOf(a->src), du = ItRcUidOf(a->dst);
     const int srcOurs = (su != 0 && net::IsUidMine(su)) ? 1 : 0;
     const int dstOurs = (du != 0 && net::IsUidMine(du)) ? 1 : 0;
@@ -4890,16 +4898,17 @@ int* detour_rclickTrade(void* gui, int* ret, const void* sectionStr, int x, int 
         const int act = rcgive::ClickAct(gate, rg.heldBox, rg.shape, rg.armed, rowOpen);
         if (act == rcgive::kQaPassNotThisRoad || act == rcgive::kQaPassRowOpen)
         {   /* fifth pass: not a first attempt this game must stop - the original runs below, the result stays upstream's */
-            ++g_qx[(act == rcgive::kQaPassNotThisRoad) ? kQxPassNotThisRoad : kQxPassRowOpen];
+            const int pk = (act == rcgive::kQaPassNotThisRoad) ? 0 : 1;   /* sixth pass: each pass kind its own timer */
+            ++g_qx[(pk == 0) ? kQxPassNotThisRoad : kQxPassRowOpen];
             const DWORD now = ::GetTickCount();
-            if (g_qxPassLineSaid == 0 || (DWORD)(now - g_qxPassLineAt) >= kQxPassLineMs)
+            if (g_qxPassLineSaid[pk] == 0 || (DWORD)(now - g_qxPassLineAt[pk]) >= kQxPassLineMs)
             {
-                g_qxPassLineSaid = 1; g_qxPassLineAt = now;
+                g_qxPassLineSaid[pk] = 1; g_qxPassLineAt[pk] = now;
                 DebugLog("[ITEMS] quick transfer on box '" + std::string(rg.heldKey) + "' (another game writes it) " + rcgive::ClickActName(act)
                          + " - the gate said '" + rcgive::ClickGateName(gate) + "', the call runs untouched [windows read src=" + N((long long)rg.srcRead)
                          + " dst=" + N((long long)rg.dstRead) + " shape=" + N((long long)rg.shape) + " armed=" + N((long long)rg.armed)
                          + " rowFree=" + N((long long)rowFree) + " rowOpen=" + N((long long)rowOpen) + "] (itemQuick passed[notThisRoad,rowOpen]="
-                         + N(g_qx[kQxPassNotThisRoad]) + "," + N(g_qx[kQxPassRowOpen]) + "; at most one such line a minute)");
+                         + N(g_qx[kQxPassNotThisRoad]) + "," + N(g_qx[kQxPassRowOpen]) + "; at most one such line a minute per kind)");
             }
         }
         else if (act == rcgive::kQaRefuse)
@@ -4908,7 +4917,9 @@ int* detour_rclickTrade(void* gui, int* ret, const void* sectionStr, int x, int 
             if (gate == rcgive::kQgOffMain || gate == rcgive::kQgRowFull) ++g_rcGiveN[(gate == rcgive::kQgOffMain) ? kRcRefusedOffMain : kRcRefusedFull];
             if (rg.heldBox != 0)
             {
+                /* kQgNotThisRoad is unreachable here: ClickAct passes it (kQaPassNotThisRoad); the arm stays for an unchanged index */
                 const int qi = (gate == rcgive::kQgNotThisRoad) ? kQxRefNotThisRoad : (gate == rcgive::kQgUnread) ? kQxRefUnread
+                             : (gate == rcgive::kQgUnreadSide) ? kQxRefUnreadSide
                              : (gate == rcgive::kQgRowFull) ? kQxRefFull : kQxRefOffMain;
                 ++g_qx[qi];
                 if (ItQxErrSay(qi) != 0)
@@ -4916,8 +4927,21 @@ int* detour_rclickTrade(void* gui, int* ret, const void* sectionStr, int x, int 
                              + rcgive::ClickGateName(gate) + " [windows read src=" + N((long long)rg.srcRead) + " dst=" + N((long long)rg.dstRead)
                              + " shape=" + N((long long)rg.shape) + " armed=" + N((long long)rg.armed) + " rowFree=" + N((long long)rowFree)
                              + "] - the engine moved nothing: a change it cannot ask the box's writer for is never made here"
-                               " (itemQuick refused[notThisRoad,unread,full,offMain]=" + N(g_qx[kQxRefNotThisRoad]) + "," + N(g_qx[kQxRefUnread])
-                             + "," + N(g_qx[kQxRefFull]) + "," + N(g_qx[kQxRefOffMain]) + ")");
+                               " (itemQuick refused[notThisRoad,unread,full,offMain,unreadSide]=" + N(g_qx[kQxRefNotThisRoad]) + "," + N(g_qx[kQxRefUnread])
+                             + "," + N(g_qx[kQxRefFull]) + "," + N(g_qx[kQxRefOffMain]) + "," + N(g_qx[kQxRefUnreadSide]) + ")");
+            }
+            else if (rg.srcRead == 0 || rg.dstRead == 0)
+            {   /* sixth pass: a refusal with no box named while a window could not be read is never silent - its own line, its own timer */
+                ++g_qx[kQxUnknownBox];
+                const DWORD now = ::GetTickCount();
+                if (g_qxUnknownLineSaid == 0 || (DWORD)(now - g_qxUnknownLineAt) >= kQxPassLineMs)
+                {
+                    g_qxUnknownLineSaid = 1; g_qxUnknownLineAt = now;
+                    ErrorLog("[ITEMS] quick transfer refused, box unknown: windows unreadable (srcRead=" + N((long long)rg.srcRead) + " dstRead="
+                             + N((long long)rg.dstRead) + " shape=" + N((long long)rg.shape) + " armed=" + N((long long)rg.armed) + " gate='"
+                             + rcgive::ClickGateName(gate) + "') - the engine moved nothing (itemQuick unknownBox=" + N(g_qx[kQxUnknownBox])
+                             + "; at most one such line a minute)");
+                }
             }
             if (ret != 0) ret[0] = kRcRefusedResult;
             return ret;
@@ -30788,7 +30812,7 @@ void ItRcDropRow(const ItRcGiveRow& r)
 void ItRcGiveRowsDrop()
 {
     for (int i = 0; i < kRcRowCap; ++i)
-        if (g_rcRow[i].used != 0) { g_rcRow[i].used = 0; ItRcDropRow(g_rcRow[i]); }
+        if (g_rcRow[i].used != 0) { g_rcRow[i].used = 0; ItRcDropRow(g_rcRow[i]); g_rcRow[i].heldBox = 0; }
 }
 /* Piece p as an ADD half, read live: the destination template with the piece's object, cell, count now and record. 1 = read. */
 int ItRcPieceEntry(const ItRcGiveJob& jb, int p, ItEntry* d, ::InventorySection** secOut, ::Inventory** invOut)
@@ -30923,7 +30947,7 @@ int ItRcGiveJobBuild(int j, const ItRcGiveRow& r, const int* idx, int n, int* co
         kindSame[p] = (std::strcmp(s_d.baseSid, r.fe.baseSid) == 0) ? 1 : 0;
     }
     const int road = rcgive::Decide(r.units, entries, uncounted, pc, pieces, kindSame);
-    if (road != rcgive::kNone && firstK >= 0 && first[firstK] >= 0 && r.heldBox != 0)
+    if (road != rcgive::kNone && firstK >= 0 && first[firstK] >= 0 && r.net == 0 && r.heldBox != 0)   /* sixth pass: a click row only */
     {   /* inventory-049 fourth pass: a row on a box another game writes whose first change is another row's turn runs at the next of
            its own changes that is free. Not a job there meant its units stood with no request (a take: a duplicate). Its changes
            before that turn are marked handled below, so the drain skips them as it does any job's. */
@@ -31007,7 +31031,8 @@ void ItRcQuickNotJob(const ItRcGiveRow& r, int why, int dstSeen)
                  : (why == kJbNoChange && ItRcSourceWrittenHere(r) != 0) ? rcgive::DroppedRowBack(1, r.give, dstSeen, still, r.units) : rcgive::kDbNone;
     const std::string head = "[ITEMS] quick transfer " + std::string(r.give != 0 ? "give" : "take") + " of '" + std::string(r.fe.baseSid) + "' x"
                              + N((long long)r.units) + " (" + N((long long)r.calls) + " call(s)) " + (r.give != 0 ? "into" : "out of") + " box '"
-                             + std::string(box.boxKey) + "' is NOT a request: " + ItRcJbName(why) + " (" + N((long long)dstSeen) + " change(s) seen in the box)";
+                             + std::string(box.boxKey) + "' is NOT a request: " + ItRcJbName(why) + " (" + N((long long)dstSeen)
+                             + (r.give != 0 ? " change(s) seen in the box)" : " change(s) seen on our character)");   /* sixth pass: a take's destination is ours */
     if (db == rcgive::kDbRaise)
     {
         if (ItRcRaisePod(ssec, sinv, r.item, r.units) != 0)
@@ -31078,6 +31103,7 @@ void ItRcGiveDrainPass(const int* idx, int n, int* consumed, int* first)
             if (r.heldBox != 0) ItRcQuickNotJob(r, why, dstSeen);   /* inventory-049: before the drop publishes the source's count */
             ItRcDropRow(r);
         }
+        r.heldBox = 0;   /* sixth pass: released - no stale verdict on a free row */
     }
 }
 /* ================ T-1079 fold 3: THE NET - A MOVE NO OTHER ROAD PAIRED, PAIRED BY ITEM RECORD, UNIT COUNT AND THE ENGINE'S OBJECT TIES ================
@@ -31150,7 +31176,7 @@ int ItRcNetRow(int j, const int* grp, int gn, const rcgive::NetChange* nc, const
     if (di < 0 || oi < 0 || plan.src < 0) { ++g_rcGiveN[kRcNetJobRefused]; return 0; }   /* not reached: NetDecide paired both sides */
     const ItEntry& se = g_ring[idx[grp[plan.src]]];
     std::memset(&s_r, 0, sizeof(s_r));
-    s_r.net = 1; s_r.part = part; s_r.give = plan.give; s_r.ourCh = g_ring[idx[grp[oi]]].ch; s_r.ourUid = uid[grp[oi]]; s_r.item = se.item;
+    s_r.net = 1; s_r.heldBox = 0; s_r.part = part; s_r.give = plan.give; s_r.ourCh = g_ring[idx[grp[oi]]].ch; s_r.ourUid = uid[grp[oi]]; s_r.item = se.item;
     std::memcpy(s_r.section, se.section, kSecCap);
     s_r.x = se.x; s_r.y = se.y; s_r.units = plan.units; s_r.gone = plan.gone; s_r.lo = lo; s_r.hi = hi + 1;
     std::memcpy(&s_r.src, &se, sizeof(ItEntry));
@@ -42644,11 +42670,11 @@ std::string ItemsDetail()
          + N(g_rcGiveN[kRcNetJobRefused]) + "," + N(g_rcGiveN[kRcNetSourceCap]) + "," + N(g_rcGiveN[kRcNetNotCharacter]) + ","
          + N(g_rcGiveN[kRcNetBack]) + "," + N(g_rcGiveN[kRcNetFull]) + "," + N(g_rcGiveN[kRcNetLinesCapped]) + "," + N(g_rcGiveN[kRcNetSplit])
          + "," + N(g_rcGiveN[kRcNetLetGo]) + "," + N(g_rcGiveN[kRcNetLetGoBack])
-         + " itemQuick[recorded,refusedNotThisRoad,refusedUnread,refusedFull,refusedOffMain,rowsNotJob,putBack,lost,escaped,takeRides,takeReask,takeStands,passedNotThisRoad,passedRowOpen]="   /* inventory-049 (fifth pass: passed) */
+         + " itemQuick[recorded,refusedNotThisRoad,refusedUnread,refusedFull,refusedOffMain,rowsNotJob,putBack,lost,escaped,takeRides,takeReask,takeStands,passedNotThisRoad,passedRowOpen,refusedUnreadSide,unknownBox]="   /* inventory-049 (fifth pass: passed; sixth: unreadSide, unknownBox) */
          + N(g_qx[kQxRecorded]) + "," + N(g_qx[kQxRefNotThisRoad]) + "," + N(g_qx[kQxRefUnread]) + "," + N(g_qx[kQxRefFull]) + ","
          + N(g_qx[kQxRefOffMain]) + "," + N(g_qx[kQxNotJob]) + "," + N(g_qx[kQxPutBack]) + "," + N(g_qx[kQxLost]) + "," + N(g_qx[kQxEscaped])
          + "," + N(g_qx[kQxTakeRides]) + "," + N(g_qx[kQxTakeReask]) + "," + N(g_qx[kQxTakeStands])
-         + "," + N(g_qx[kQxPassNotThisRoad]) + "," + N(g_qx[kQxPassRowOpen])
+         + "," + N(g_qx[kQxPassNotThisRoad]) + "," + N(g_qx[kQxPassRowOpen]) + "," + N(g_qx[kQxRefUnreadSide]) + "," + N(g_qx[kQxUnknownBox])
          + " itemOwner2[unresolvedDeferred,notebookRefused,single,recordSlot,unknown,handbackAsked,handbackDeferred,handbackAnswered,handbackEndedNoAnswer,handbackServed]="
          + N(g_ownUnresolvedDeferred) + "," + N(g_ownNotebookRefused) + "," + N(g_ownSingle) + "," + N(g_ownRecordSlot) + ","
          + N(g_ownUnknown) + "," + N(g_handbackAsked) + "," + N(g_handbackDeferred) + "," + N(g_handbackAnswered) + ","

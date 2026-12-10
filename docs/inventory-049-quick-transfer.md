@@ -105,8 +105,8 @@ writer's record (`ItDropReask` → P109 re-read), but the character half is not 
 |---|---|---|
 | drag, character ↔ box (pickup, drop) | request-able and wired | the drain's pointer pairing (`s_pair`) → `ItCrossTransfer`; the held drop `g_heldPend` / `HdMergedAt` (a drop merged onto a stack) |
 | drag inside the box (another cell) | request-able and wired | P105 HOLD + LAND: `HdSendHold` / `HdSendLand`, `HdOneTickOk`; in a batch `ItArrangeDefer` / `ItArrangeSendFlush` |
-| **shift-add / right-click give** into the box | **recorded and carried; follow-up calls pass through; unrecordable first attempt refused** (fifth pass) | `detour_rclickTrade` + `rcgive::ClickGate` + `rcgive::ClickAct` (a follow-up call for an open row, `ItRcRowOpenFor`, or not this road → passes untouched; an unrecordable first attempt → refused, never made) → `ItRcGiveEnd` row → `ItRcGiveRun` → `ItCrossTransfer`; not a job → `ItRcQuickNotJob` (put back onto our stack) |
-| **shift-take / right-click take** out of the box | **recorded and carried; follow-up calls pass through; unrecordable first attempt refused** (fifth pass; the gate as for a give). Fourth pass: the box's removal rides the take's own request; a take that is not a request is undone; one residual (source cap), below | same gate and row → `ItCrossTransfer` take (the T-164 take request, `T-1260 take … from uid 0`), `ItRcMergedTakeUndo` for a take merged onto our stack. The box's removal at the owner lone arm → `ItBoxTakeFor` + `rcgive::TakeRemovalRides`: it rides that take (open in `g_pend`, or yes and awaiting the writer's change in `g_showAwait`). It is not booked `boxOwnerUnpaired`, not put in the Arrange batch, and the box is re-read after the answer. A row on that box whose first change is another row's turn runs at its next free change (`ItRcGiveJobBuild`). A take row that is still not a job → `rcgive::DroppedTakeBack`: no change on our character → this copy of the box is re-read from its writer (`kDbReask`); its units on our character → ERROR `kDbStands` |
+| **shift-add / right-click give** into the box | **recorded and carried; follow-up calls pass through; unrecordable first attempt refused; a click whose other window cannot be read refused** (fifth / sixth pass) | `detour_rclickTrade` + `rcgive::ClickGate` + `rcgive::ClickAct` (a follow-up call for an open row, `ItRcRowOpenFor`, or both windows read and not this road → passes untouched; an unrecordable first attempt → refused, never made; sixth pass: the other window unreadable, e.g. a backpack, shape `kQsUnreadSide` → refused, never passed; all of this on the main thread only, see the sixth pass) → `ItRcGiveEnd` row → `ItRcGiveRun` → `ItCrossTransfer`; not a job → `ItRcQuickNotJob` (put back onto our stack) |
+| **shift-take / right-click take** out of the box | **recorded and carried; follow-up calls pass through; unrecordable first attempt refused; an unreadable other window refused** (fifth / sixth pass; the gate as for a give). Fourth pass: the box's removal rides the take's own request; a take that is not a request is undone; one residual (source cap), below | same gate and row → `ItCrossTransfer` take (the T-164 take request, `T-1260 take … from uid 0`), `ItRcMergedTakeUndo` for a take merged onto our stack. The box's removal at the owner lone arm → `ItBoxTakeFor` + `rcgive::TakeRemovalRides`: it rides that take (open in `g_pend`, or yes and awaiting the writer's change in `g_showAwait`). It is not booked `boxOwnerUnpaired`, not put in the Arrange batch, and the box is re-read after the answer. A row on that box whose first change is another row's turn runs at its next free change (`ItRcGiveJobBuild`). A take row that is still not a job → `rcgive::DroppedTakeBack`: no change on our character → this copy of the box is re-read from its writer (`kDbReask`); its units on our character → ERROR `kDbStands` |
 | split inside the box (units to another cell) | request-able and wired | the one-tick split pass (op 3 + clone op 0) → HOLD (units) + LAND, `HdOneTickOk` |
 | split dragged out (part of a stack onto the cursor) | request-able and wired | `HdSplitPickup` → HOLD for the units; its drop → LAND or `ItCrossTransfer` |
 | stack merge inside the box | request-able and wired | Arrange batch: `coopinv::ArrangeSends` merged LAND (`ItArrangeSendFlush`); a dragged merge: `HdMergedAt` |
@@ -166,8 +166,8 @@ passes through untouched: the original `RClickAutoTrade` runs, `ret` is upstream
 
 | call | answer |
 |---|---|
-| shape neither a give nor a take of this game's (`src=0` / `dst=0`, both ours, neither ours) | **pass** (`pass: notThisRoad`), whatever else the gate said |
-| `armed=0`, a row already open for this click (`ItRcRowOpenFor`: the same box key, shape, source and destination windows; the item is not in the key, and a row whose source object is gone counts) | **pass** (`pass: row already open`): the engine's follow-up call. This includes off the main thread and no row left |
+| shape neither a give nor a take of this game's (`src=0` / `dst=0`, both ours, neither ours) | **pass** (`pass: notThisRoad`), whatever else the gate said. **Sixth pass: superseded for `src=0` / `dst=0`** - an unreadable window is `kQsUnreadSide` and is refused on his box (below); only both-read, both-ours / neither-ours passes |
+| `armed=0`, a row already open for this click (`ItRcRowOpenFor`: the same box key, shape, source and destination windows; the item is not in the key, and a row whose source object is gone counts) | **pass** (`pass: row already open`): the engine's follow-up call. This includes no row left. **Not off the main thread** (sixth pass correction): `heldBox` and the row lookup are main-thread only, so off the main thread `heldBox` is 0 and the old rule applies - a give or take is refused (`kQgOffMain`, a follow-up call included), anything else goes |
 | `armed=0`, no row for this click, his box, a give or a take | **refused**, as before (the unrecordable first attempt) |
 | `armed=1` that cannot be recorded (no row left, its row full, e.g. the 33rd unit of a Shift+Right-Click) | **refused**, as before. A read item names something the call would move, so it is a first attempt even with a row open |
 | a box this game or nobody writes | unchanged: the two old refusals (off the main thread, no row left) |
@@ -182,6 +182,34 @@ counted `itemQuick passed[notThisRoad,rowOpen]`. Its Info line is said at most o
   happens.
 - A pass runs the engine's own call unrecorded. For a not-this-road call nothing of it is this game's. For a follow-up call the item
   it names is already gone from its cell.
+
+## Sixth pass: an unreadable window is not "not this road", and it is never silent
+
+`ItRcSide` returns 0 when a window has no inventory, its owner is neither a character nor a building, or its addressee is neither a
+character nor a box - a backpack's window is one. Before, the click's shape stayed `kQsNotThisRoad`, and on his box `ClickAct` passed
+it untouched and unrecorded: a right-click between a backpack and his box was defect A again.
+
+| call | answer |
+|---|---|
+| a window unreadable (`srcRead=0` or `dstRead=0`, shape `kQsUnreadSide` = 3), his box in the other window (`heldBox=1`) | **refused** (`kQgUnreadSide`, counted `refused[unreadSide]`, on the `REFUSED` ERROR line). Never a pass, whatever `armed` / `rowOpen` say |
+| a window unreadable, no box another game writes | **goes**, as before (upstream keeps what it did) |
+| both windows read, not this game's (both ours / neither ours) | **pass** (`pass: notThisRoad`), as in the fifth pass |
+| off the main thread | `heldBox` is never set there, so the old rule: a give or take refused (`kQgOffMain`), anything else goes. No call off the main thread is passed as a follow-up |
+
+- **The box-unknown line.** A refusal with `heldBox=0` while a window could not be read says
+  `[ITEMS] quick transfer refused, box unknown: windows unreadable (srcRead=… dstRead=… shape=… armed=… gate='…') - the engine moved nothing`
+  (ErrorLog, its own 60 s timer, counted `unknownBox`). With today's gate no call reaches it: with `heldBox=0` an unreadable
+  window is never a give or take, so neither old refusal applies. It is a guard, so that a future refusal of that kind is never silent.
+- Each pass kind (`notThisRoad`, `rowOpen`) has its own 60 s timer.
+- A net row (`ItRcNetRow`) sets `heldBox = 0`, a released row (`ItRcGiveDrainPass`, `ItRcGiveRowsDrop`) clears it, and
+  `ItRcGiveJobBuild`'s next-free-turn arm runs only for `r.net == 0`.
+- `ItRcQuickNotJob` says `change(s) seen on our character` for a take (its `dstSeen` counts our character), `… in the box` for a give.
+- `rcgive::ClickShape` compares normalized booleans.
+- The `kQgNotThisRoad` arm of the `REFUSED` counter is unreachable (`ClickAct` passes it). It stays, marked so.
+
+**Residual, and the one to watch.** The fifth-pass test saw `src=0` calls on his box right after a `recorded` line. If those were
+the engine's follow-up calls of a recorded give, and not a backpack, they are now refused, and the refusal aborts the recorded click
+(the fifth pass's "nothing moved"). The proving lines below say how to tell.
 
 ## Tests
 
@@ -225,6 +253,17 @@ counted `itemQuick passed[notThisRoad,rowOpen]`. Its Info line is said at most o
     - the pass names (`pass: notThisRoad`, `pass: row already open`).
   - **Three mutations** each failed it: a not-this-road call refused; a row-open pass for a read item; a follow-up off the main
     thread refused.
+- **Sixth pass, run here.** `t_inv049_quick_transfer` and `t_inv049_stuck_ask` extracted with `rcgive.h`, `holdwire.h` and
+  `boxrec.h`, compiled with `g++ -std=gnu++11`, run: **0 failures**. The whole-suite shim build of the fifth pass was not repeated.
+  New cases in block `3b`:
+  - `ClickShapeRead`: either window unread → `kQsUnreadSide`; both read → `ClickShape` as before;
+  - `ClickShape` normalizes its booleans;
+  - an unreadable window and his box → `kQgUnreadSide`, refused (with an open row and with a read item too);
+  - an unreadable window and no box another game writes → goes, on and off the main thread;
+  - both read, not ours → `pass: notThisRoad`;
+  - `QuickRequestOf(kQsUnreadSide, …)` → no request.
+- **Not compiled (sixth pass):** the `items.cpp` side (`ItRcGiveBegin`'s shape, the box-unknown line, the per-kind timers, the
+  `heldBox` clears, the take wording, the two new report counters). It was reviewed by hand only.
 - **Not compiled (fifth pass):** the `items.cpp` side (`ItRcRowOpenFor`, the detour's pass branch and its Info line, the two new
   report counters). It was reviewed by hand only.
 - **Not compiled (fourth pass):** the `items.cpp` side (`HdAskTick`, `ItRcQuickNotJob`'s take arm, `ItRcGiveJobBuild`'s next
@@ -288,13 +327,24 @@ then at most once a minute:
 [ITEMS] quick transfer on box '1875-…' (another game writes it) pass: row already open - the gate said 'the clicked item could not be read …', the call runs untouched [windows read src=1 dst=1 shape=2 armed=0 rowFree=0 rowOpen=1] (itemQuick passed[notThisRoad,rowOpen]=0,N; at most one such line a minute)
 ```
 
-and for the `src=0` calls `… pass: notThisRoad - the gate said 'neither or both windows …'`. A `quick transfer REFUSED` right after a
-`recorded` line for the same click must not appear. If it does with `rowOpen` absent, see the drain residual in the fifth-pass section.
+A `quick transfer REFUSED` right after a `recorded` line for the same click must not appear. If it does with `rowOpen` absent, see
+the drain residual in the fifth-pass section.
+
+**Sixth pass, a right-click between a backpack and his box:** nothing moves, and the log says so (ERROR, rate-limited per kind):
+
+```
+[ITEMS] quick transfer REFUSED on box '1875-…' (another game writes it): the other window could not be read (no inventory, or neither a character nor a box - e.g. a backpack): whether the click is this game's is unknown [windows read src=0 dst=1 shape=3 armed=0 rowFree=0] - the engine moved nothing …
+```
+
+No `pass: notThisRoad` line with `src=0` or `dst=0` may appear any more. **The regression to look for:** this `REFUSED … shape=3`
+line about 1 ms after a `recorded` line for a click between our character and his box (not a backpack), with that click's item
+not reaching his box. That means the engine's follow-up call reads the source window as unreadable, and the gate now aborts it.
 
 **REPORT tokens:**
 
-- `itemQuick[recorded,refusedNotThisRoad,refusedUnread,refusedFull,refusedOffMain,rowsNotJob,putBack,lost,escaped,takeRides,takeReask,takeStands,passedNotThisRoad,passedRowOpen]`:
+- `itemQuick[recorded,refusedNotThisRoad,refusedUnread,refusedFull,refusedOffMain,rowsNotJob,putBack,lost,escaped,takeRides,takeReask,takeStands,passedNotThisRoad,passedRowOpen,refusedUnreadSide,unknownBox]`:
   we want `recorded` > 0, `lost` = `escaped` = `takeStands` = 0, and `takeRides` > 0 after a take whose removal rang separately.
-  Fifth pass: `refusedNotThisRoad` = 0, and `passedRowOpen` > 0 after a click whose follow-up call came.
+  Fifth pass: `refusedNotThisRoad` = 0, and `passedRowOpen` > 0 after a click whose follow-up call came. Sixth pass:
+  `refusedUnreadSide` > 0 only after a backpack / unreadable-window click on his box, and `unknownBox` = 0.
 - `askStuck[rows,boxes]`.
 - `boxLiveHeld[request,…]` should stop climbing.
