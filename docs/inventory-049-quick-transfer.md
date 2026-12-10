@@ -107,6 +107,8 @@ writer's record (`ItDropReask` → P109 re-read), but the character half is not 
 | drag inside the box (another cell) | request-able and wired | P105 HOLD + LAND: `HdSendHold` / `HdSendLand`, `HdOneTickOk`; in a batch `ItArrangeDefer` / `ItArrangeSendFlush` |
 | **shift-add / right-click give** into the box | **recorded and carried; follow-up calls pass through; unrecordable first attempt refused; a click whose other window cannot be read refused** (fifth / sixth pass) | `detour_rclickTrade` + `rcgive::ClickGate` + `rcgive::ClickAct` (a follow-up call for an open row, `ItRcRowOpenFor`, or both windows read and not this road → passes untouched; an unrecordable first attempt → refused, never made; sixth pass: the other window unreadable, e.g. a backpack, shape `kQsUnreadSide` → refused, never passed; all of this on the main thread only, see the sixth pass) → `ItRcGiveEnd` row → `ItRcGiveRun` → `ItCrossTransfer`; not a job → `ItRcQuickNotJob` (put back onto our stack) |
 | **shift-take / right-click take** out of the box | **recorded and carried; follow-up calls pass through; unrecordable first attempt refused; an unreadable other window refused** (fifth / sixth pass; the gate as for a give). Fourth pass: the box's removal rides the take's own request; a take that is not a request is undone; one residual (source cap), below | same gate and row → `ItCrossTransfer` take (the T-164 take request, `T-1260 take … from uid 0`), `ItRcMergedTakeUndo` for a take merged onto our stack. The box's removal at the owner lone arm → `ItBoxTakeFor` + `rcgive::TakeRemovalRides`: it rides that take (open in `g_pend`, or yes and awaiting the writer's change in `g_showAwait`). It is not booked `boxOwnerUnpaired`, not put in the Arrange batch, and the box is re-read after the answer. A row on that box whose first change is another row's turn runs at its next free change (`ItRcGiveJobBuild`). A take row that is still not a job → `rcgive::DroppedTakeBack`: no change on our character → this copy of the box is re-read from its writer (`kDbReask`); its units on our character → ERROR `kDbStands` |
+| **shift-click between a worn pack and his box** (seventh pass) | **recorded and carried** when the pack is on a character this game runs: pack → his box is a give, his box → pack is a take, the clicked cell kept as section and cell (`backpack_content 5,7`). A pack with no character to name is **refused, with its case named** | `ItRcSide` → `ItRcPackSide`: the pack item's own location (read as `ItAddresseeFrom`'s pack arm reads it), its parent found by the bag road's `ItBagResolveEntry` (no second walk). The side is the wearer (`kKindChar`, `bagPath.has 1`), the form a ring pack entry takes at the drain, so `ItRcSameSide` / `ItHalfResolve` / `ItCrossTransfer`'s `localBag` carry it. `rcgive::PackPieceCounts`: a change inside the row's own pack counts as a piece (a take into the pack is paired, not the back road). Refused cases (`rcgive::PackSideOf`): unparented (ground / copy before placement), inside another pack, inside a box, no parent found, off the main thread |
+| **his box while our quick transfer is in flight** (seventh pass) | **held** (`held=request-open`) from the click until the answer, then the after-request wait; a box with nothing in flight applies as before | `g_qxOpen` (`ItQxOpenNew` at `ItRcGiveEnd`, `ItQxNoteSends` after each `ItCrossTransfer` in `ItRcGiveRun`, ended by `ItRcGiveDrainPass` / `ItQxOpenSettle` when no request was made) → `ItQxOpenOn` → `ItBoxOwnRequestOpen` (live apply, `coopbrec::BoxLiveChoice` `kBlvHoldRequest`) and `ItBoxHasPendingMoves` (the parity open answer). `rcgive::QuickRowHolds`: recorded ≤ 3 s, sent while a `g_pend` id is open, ≤ 15 s. `BoxAskOpened` at the click takes the after-request generation |
 | split inside the box (units to another cell) | request-able and wired | the one-tick split pass (op 3 + clone op 0) → HOLD (units) + LAND, `HdOneTickOk` |
 | split dragged out (part of a stack onto the cursor) | request-able and wired | `HdSplitPickup` → HOLD for the units; its drop → LAND or `ItCrossTransfer` |
 | stack merge inside the box | request-able and wired | Arrange batch: `coopinv::ArrangeSends` merged LAND (`ItArrangeSendFlush`); a dragged merge: `HdMergedAt` |
@@ -214,6 +216,48 @@ it untouched and unrecorded: a right-click between a backpack and his box was de
 the engine's follow-up calls of a recorded give, and not a backpack, they are now refused, and the refusal aborts the recorded click
 (the fifth pass's "nothing moved"). The proving lines below say how to tell.
 
+## Seventh pass: a worn pack is a window this game can own; a box does not flicker under our own request
+
+**A. The pack.** The sixth pass refused every click between a worn pack and his box (`shape=3`, "e.g. a backpack"). The cause was
+`ItRcSide`'s first gate, which dropped `kOwnBackpack`. A pack's window now goes to `ItRcPackSide`:
+
+- it reads the pack item's own section and cell (POD, guarded, as `ItAddresseeFrom` reads them);
+- it asks `ItBagResolveEntry` for the parent: the same pointer compare, memo and nested-pack tagging the drain uses;
+- the side becomes the wearer, with `bagPath` naming the pack. That is the form a pack move's ring entry takes after the drain
+  resolves it, so the row compares with the ring and resolves through the path everywhere downstream. Nothing new on the wire:
+  our pack half stays local (`ItPending::localBag`), and the request names his box's cell.
+
+`ItRcGiveJobBuild` used to leave every destination change inside a pack uncounted, which sent a take into a pack down the back
+road. Now a change inside the row's own pack (same parent cell) counts (`rcgive::PackPieceCounts`). Any other pack change is
+still uncounted, as before.
+
+| pack | answer |
+|---|---|
+| worn by (or carried on) a character this game runs, his box in the other window | give (pack → box) or take (box → pack), recorded and asked of the writer |
+| worn by a character this game does not run | both read, not ours: `pass: notThisRoad`, as for that character's own window |
+| on the ground, or filled on a copy before placement (no `isInInventory` / section / cell) | refused, `pack: … a pack in no inventory (on the ground, or filled on a copy before it was placed)` |
+| inside another pack / inside a box / no loaded character or box holds it / off the main thread | refused, each named |
+
+`ItBagResolveEntry`'s own `bag noParent` ERROR is silenced for the click (`g_bagResolveQuiet`): its count still goes up, and the
+`REFUSED` line names the case instead, on its existing budget. The walk's success counters (`bag parentChar`) now include clicks.
+`BoxPutRefusedGui` passes no `packWhy` and never walks.
+
+**B. The hold.** `g_pend` rows already held the box (`ItBoxOwnRequestOpen`). Nothing held it between the click and the drain's
+send, and a take's box side rings nothing there (a raw write), so `ItBoxHasPendingMoves` could not see it. Each click row on his
+box now opens an entry (`g_qxOpen`):
+
+- **recorded** → **sent**: the `g_pend` ids its job opened;
+- **ended** when they are all gone (answered or lapsed), when the row is not a request, or by the clock: 3 s recorded, 15 s sent.
+
+While an entry is open, `ItBoxOwnRequestOpen` says 1, so the live apply holds with `held=request-open`, and `ItBoxHasPendingMoves`
+says 1, so the parity open answer waits. `BoxAskOpened` runs at the click, so the after-request wait starts from the click's
+generation. A record kept while the entry was open still waits, after the answer, for a newer one (≤ 10 s, the existing rule).
+
+**Residual, not closed.** A writer record written before the writer served our request, but **received only after** the answer,
+has a generation above every generation we kept while the request was open, so it applies. Telling it apart would need the
+answer to carry the writer's generation (a protocol change) or a contents test. If the flicker remains with the lines below
+present, this is the case.
+
 ## Tests
 
 - **New:** `t_inv049_quick_transfer` and `t_inv049_stuck_ask` in `suite_part3.cpp`, registered in `suite.h` / `test_main.cpp`.
@@ -273,6 +317,21 @@ the engine's follow-up calls of a recorded give, and not a backpack, they are no
   free turn, `ItBoxTakeFor` and the lone arm, `ItQxErrSay`). It was reviewed by hand only. CI's VS2010 build is the first compile.
 - **Not compiled:** the `items.cpp` changes (the detour gate, `ItRcQuickNotJob`, `ItQxRowFor`, the `HdAskTick` clock,
   `BoxLiveApplyOne`'s release). They were reviewed by hand only. CI's VS2010 build is the first compile.
+
+- **Seventh pass, run here.** `suite_part3.cpp` compiled whole with `g++ -std=gnu++11` and the MSVC shim, linked with `cfgtext`,
+  `clockmath`, `storemeta` and `writerladder`. Eight tests ran: `t_inv046_handback_merge`, `t_inv047_host_edits`,
+  `t_inv048_arrange`, `t_inv048_arrange_send`, `t_inv049_quick_transfer`, `t_inv049_stuck_ask`, `t_inv2a_net_diff` and the new
+  `t_inv049_pack_and_hold`. Result: **0 failures**.
+  - `t_inv049_pack_and_hold` covers every `PackSideOf` case and its name.
+  - Both pack directions through `ClickShapeRead` / `ClickGate` / `ClickAct`, plus a pack's follow-up call, a pack with no parent
+    (refused on his box, goes elsewhere) and their pack (not this road).
+  - `PackPieceCounts`: a take into our pack is paired; another pack's change is not counted.
+  - `QuickRowHolds` / `QuickRowEnd` through `BoxLiveChoice`: recorded and sent hold `request-open`, the answer releases it into
+    `after-request`, the newer record applies, and nothing open applies.
+- **Not compiled (seventh pass):** the `items.cpp` side (`ItRcPackSide`, `ItRcSide`'s `packWhy`, the refusal and recorded
+  words, `g_qxOpen` and its hooks in `ItRcGiveEnd` / `ItRcGiveDrainPass` / `ItRcGiveRun` / `ItBoxOwnRequestOpen` /
+  `ItBoxHasPendingMoves` / `BoxLiveApplyOne`, the `itemQuick7` token). It was reviewed by hand only; CI's VS2010 build is the
+  first compile.
 
 ## Lines that prove it on the next in-game test (`shared_wastelands_log.txt`)
 
@@ -343,11 +402,37 @@ No `pass: notThisRoad` line with `src=0` or `dst=0` may appear any more. **The r
 line about 1 ms after a `recorded` line for a click between our character and his box (not a backpack), with that click's item
 not reaching his box. That means the engine's follow-up call reads the source window as unreadable, and the gate now aborts it.
 
+**Seventh pass, pack → his box** (Shift+Right-Click out of our character's worn pack):
+
+```
+[ITEMS] quick transfer recorded: a give of '<sid>' from uid <U> (in the pack at <section> <x>,<y> on it) into box '1459-…' (another game writes it), source cell backpack_content 5,7 - the drain asks its writer … (itemQuick recorded=… pack[side]=…)
+[ITEMS] quick transfer in flight on box '1459-…' (a give of '<sid>'): the row is open - the box's live apply holds the writer's records until its answer (request-open)
+[ITEMS] right-click give: … (rcGive give)
+[ITEMS] quick transfer in flight on box '1459-…' (a give of '<sid>'): request <id> sent - the box's live apply holds until it is answered
+```
+
+**His box → pack:** the same lines, with `a take of '<sid>' out of box '1459-…' (another game writes it) into uid <U> (in the pack at … on it)` and `rcGive take`.
+Neither direction may print `shape=3` any more for a pack on our character.
+
+**A pack with no parent:** `[ITEMS] quick transfer REFUSED on box '…': the other window could not be read … [pack: src=a pack in no inventory (on the ground, or filled on a copy before it was placed) dst=- (itemQuick pack[side,refused]=…,…)] [windows read src=0 …]`.
+
+**The hold** (the non-writer's log, during the flight):
+
+```
+[BOX] live apply key=1459-… gen=42 items=4 held=request-open by our quick transfer (sent, waiting for its answer; itemQuick hold[held]=…) (this game's box is gen=…)
+[ITEMS] quick transfer in flight on box '1459-…' (…): ended - its request(s) are no longer open (answered, or lapsed by the request table) after <N> ms - the writer's next record goes in …
+[BOX] live apply key=1459-… gen=<newer> … held=none applied …
+```
+
+In the flight window there must be **no** `held=none applied` for that box. `held=after-request` between the two is expected.
+`ENDED BY THE CLOCK` (ERROR, `hold[capped]`) means a row was never drained or never answered.
+
 **REPORT tokens:**
 
 - `itemQuick[recorded,refusedNotThisRoad,refusedUnread,refusedFull,refusedOffMain,rowsNotJob,putBack,lost,escaped,takeRides,takeReask,takeStands,passedNotThisRoad,passedRowOpen,refusedUnreadSide,unknownBox]`:
   we want `recorded` > 0, `lost` = `escaped` = `takeStands` = 0, and `takeRides` > 0 after a take whose removal rang separately.
   Fifth pass: `refusedNotThisRoad` = 0, and `passedRowOpen` > 0 after a click whose follow-up call came. Sixth pass:
   `refusedUnreadSide` > 0 only after a backpack / unreadable-window click on his box, and `unknownBox` = 0.
+- Seventh pass: `itemQuick7[packSide,packRefused,holdHeld,holdAnswered,holdCapped,holdFull]`. We want `packSide` > 0 after a pack click, `holdHeld` > 0 during a flight, and `holdCapped` = `holdFull` = 0.
 - `askStuck[rows,boxes]`.
 - `boxLiveHeld[request,…]` should stop climbing.
