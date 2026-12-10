@@ -9698,11 +9698,13 @@ void t_inv049_pack_and_hold()
     /* 5. eighth pass: the hold ends on the RECORD, not on the answer (QuickAnsweredNext / QuickRecordShows / QuickAwaitEnd) */
     {
         /* answered: a yes waits for the record; every request refused ends at the answer; a lapse (neither) waits too */
-        if (QuickAnsweredNext(1, 1, 0) != kQoAwait || QuickAnsweredNext(1, 0, 0) != kQoAwait)
+        if (QuickAnsweredNext(1, 1, 1, 0) != kQoAwait || QuickAnsweredNext(1, 1, 0, 0) != kQoAwait)
             Fail("await: a give with a yes (or no answer yet) waits for the record");
-        if (QuickAnsweredNext(0, 1, 0) != kQoFree || QuickAnsweredNext(0, 0, 0) != kQoFree)
+        if (QuickAnsweredNext(1, 0, 1, 0) != kQoFree)
+            Fail("await: a give with NOTHING shown (a merge onto a stack already in the box) ends at its answer");
+        if (QuickAnsweredNext(0, 1, 1, 0) != kQoFree || QuickAnsweredNext(0, 1, 0, 0) != kQoFree)
             Fail("await: a TAKE ends at its answer - the units have already left this game's copy");
-        if (QuickAnsweredNext(1, 0, 1) != kQoFree || QuickAnsweredNext(1, 0, 3) != kQoFree) Fail("await: every request refused - ends at the answer");
+        if (QuickAnsweredNext(1, 1, 0, 1) != kQoFree || QuickAnsweredNext(1, 1, 0, 3) != kQoFree) Fail("await: every request refused - ends at the answer");
         if (QuickRowHolds(kQoAwait, 0, 100u) != 0 || QuickRowHolds(kQoAwait, 1, 100u) != 0) Fail("await: not request-open (held=after-request instead)");
         /* the log: the box held 5 of '580-gamedata.base' (record gen 70), we gave 5 - the record must hold 10 */
         if (QuickRecordShows(1, 1, 5, 5, 5) != 0) Fail("await: answered + record unchanged - does not show it");
