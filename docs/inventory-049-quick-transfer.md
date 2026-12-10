@@ -108,7 +108,8 @@ writer's record (`ItDropReask` → P109 re-read), but the character half is not 
 | **shift-add / right-click give** into the box | **recorded and carried; follow-up calls pass through; unrecordable first attempt refused; a click whose other window cannot be read refused** (fifth / sixth pass) | `detour_rclickTrade` + `rcgive::ClickGate` + `rcgive::ClickAct` (a follow-up call for an open row, `ItRcRowOpenFor`, or both windows read and not this road → passes untouched; an unrecordable first attempt → refused, never made; sixth pass: the other window unreadable, e.g. a backpack, shape `kQsUnreadSide` → refused, never passed; all of this on the main thread only, see the sixth pass) → `ItRcGiveEnd` row → `ItRcGiveRun` → `ItCrossTransfer`; not a job → `ItRcQuickNotJob` (put back onto our stack) |
 | **shift-take / right-click take** out of the box | **recorded and carried; follow-up calls pass through; unrecordable first attempt refused; an unreadable other window refused** (fifth / sixth pass; the gate as for a give). Fourth pass: the box's removal rides the take's own request; a take that is not a request is undone; one residual (source cap), below | same gate and row → `ItCrossTransfer` take (the T-164 take request, `T-1260 take … from uid 0`), `ItRcMergedTakeUndo` for a take merged onto our stack. The box's removal at the owner lone arm → `ItBoxTakeFor` + `rcgive::TakeRemovalRides`: it rides that take (open in `g_pend`, or yes and awaiting the writer's change in `g_showAwait`). It is not booked `boxOwnerUnpaired`, not put in the Arrange batch, and the box is re-read after the answer. A row on that box whose first change is another row's turn runs at its next free change (`ItRcGiveJobBuild`). A take row that is still not a job → `rcgive::DroppedTakeBack`: no change on our character → this copy of the box is re-read from its writer (`kDbReask`); its units on our character → ERROR `kDbStands` |
 | **shift-click between a worn pack and his box** (seventh pass) | **recorded and carried** when the pack is on a character this game runs: pack → his box is a give, his box → pack is a take, the clicked cell kept as section and cell (`backpack_content 5,7`). A pack with no character to name is **refused, with its case named** | `ItRcSide` → `ItRcPackSide`: the pack item's own location (read as `ItAddresseeFrom`'s pack arm reads it), its parent found by the bag road's `ItBagResolveEntry` (no second walk). The side is the wearer (`kKindChar`, `bagPath.has 1`), the form a ring pack entry takes at the drain, so `ItRcSameSide` / `ItHalfResolve` / `ItCrossTransfer`'s `localBag` carry it. `rcgive::PackPieceCounts`: a change inside the row's own pack counts as a piece (a take into the pack is paired, not the back road). Refused cases (`rcgive::PackSideOf`): unparented (ground / copy before placement), inside another pack, inside a box, no parent found, off the main thread |
-| **his box while our quick transfer is in flight** (seventh pass) | **held** (`held=request-open`) from the click until the answer, then the after-request wait; a box with nothing in flight applies as before | `g_qxOpen` (`ItQxOpenNew` at `ItRcGiveEnd`, `ItQxNoteSends` after each `ItCrossTransfer` in `ItRcGiveRun`, ended by `ItRcGiveDrainPass` / `ItQxOpenSettle` when no request was made) → `ItQxOpenOn` → `ItBoxOwnRequestOpen` (live apply, `coopbrec::BoxLiveChoice` `kBlvHoldRequest`) and `ItBoxHasPendingMoves` (the parity open answer). `rcgive::QuickRowHolds`: recorded ≤ 3 s, sent while a `g_pend` id is open, ≤ 15 s. `BoxAskOpened` at the click takes the after-request generation |
+| **his box while our quick transfer is in flight** (seventh pass) | **held** (`held=request-open`) from the click until the answer, then the after-request wait; a box with nothing in flight applies as before | `g_qxOpen` (`ItQxOpenNew` at `ItRcGiveEnd`, `ItQxNoteSends` after each `ItCrossTransfer` in `ItRcGiveRun`, ended by `ItRcGiveDrainPass` / `ItQxOpenSettle` when no request was made) → `ItQxOpenOn` → `ItBoxOwnRequestOpen` (live apply, `coopbrec::BoxLiveChoice` `kBlvHoldRequest`) and `ItBoxHasPendingMoves` (the parity open answer). `rcgive::QuickRowHolds`: recorded ≤ 3 s, sent while a `g_pend` id is open, ≤ 15 s. `BoxAskOpened` at the click takes the after-request generation. **Eighth pass:** an answered row is not freed; it waits for the writer's record (`kQoAwait`, `held=after-request`), see below |
+| **the cell a quick give lands in on his box** (eighth pass) | **shown at the cell the request names, or not shown at all**; never a cell this game picked on its own | `ItQxShowInBox` (from `ItShowStart`, after the undo and the escrow), `rcgive::QuickCellRule`; removed on a refusal / lapse by `ItQxShowInBoxEnd` (from `ItShowSettle`). Table of shapes in the eighth-pass section |
 | split inside the box (units to another cell) | request-able and wired | the one-tick split pass (op 3 + clone op 0) → HOLD (units) + LAND, `HdOneTickOk` |
 | split dragged out (part of a stack onto the cursor) | request-able and wired | `HdSplitPickup` → HOLD for the units; its drop → LAND or `ItCrossTransfer` |
 | stack merge inside the box | request-able and wired | Arrange batch: `coopinv::ArrangeSends` merged LAND (`ItArrangeSendFlush`); a dragged merge: `HdMergedAt` |
@@ -258,6 +259,91 @@ has a generation above every generation we kept while the request was open, so i
 answer to carry the writer's generation (a protocol change) or a contents test. If the flicker remains with the lines below
 present, this is the case.
 
+## Eighth pass: the hold ends on the record, and the cell is not invented here
+
+**The report** (in game on `79d6573d`): box moves work, worn packs work both ways. On a box another game writes, a deposit
+appears, disappears for 2-3 s and comes back, and a Shift+Right-Click comes back in a different cell, usually the second free
+one. The box's owner sees every change at once.
+
+**What the code shows the vanish is made of.** There are two parts. The brief named only the first. The second turned up while
+tracing the give.
+
+1. **The hold ended on the answer** (the brief's cause A). `QuickRowEnd` freed the row as soon as its `g_pend` request was
+   answered. A record the writer wrote before serving the request could still arrive. It was above every generation kept while the
+   request was open, so the after-request rule let it in, and the box lost the change on screen.
+2. **This game did not show the give at all during the flight.** Not in the brief. For a give into a box another game writes,
+   `ItCrossTransfer` undoes the engine's placement at the drain. `ItShowStart` (`kShowGive`) then moves the units into escrow,
+   which is in no inventory. From the drain until the writer's record was applied, the box showed nothing of the give. Fixing 1
+   alone would not have closed the gap.
+
+**Why the cell moved.** Every give already names a cell: `ItemRequestMsg::ownerX/ownerY` is the cell this game's engine used.
+The writer's `ItOwnerGive` → `ItPlace` puts a new object in exactly that cell when it is free on its own copy, and moves it only
+when the cell is taken. Two ways the cell was taken there:
+
+- **Our previous deposit.** It sat in escrow here, so its cell looked free to our engine on the next click. The writer already
+  had it in that cell, so the new item went to the next free one. That is the "second free slot" pattern.
+- **Our copy was behind the writer.** For example, gen 70 held `after-request` while this game showed gen 69.
+
+### A. The third state: answered, waiting for the record (`kQoAwait`)
+
+| state | holds how | ends |
+|---|---|---|
+| recorded (`kQoRecorded`) | `held=request-open` | sent, or not a request, or 3 s |
+| sent (`kQoSent`) | `held=request-open` | answered: every request refused → **ended**; any yes, or a lapse → **awaiting**. 15 s cap |
+| **awaiting** (`kQoAwait`, new) | **`held=after-request`**: the live apply (`BoxLiveApplyOne`) and the parity open answer (`ItParityApply`, deferred) take no record that does not show the change | a record **shows** the change (`kQoShown`) → it goes in; **grace** 4 s after the answer (`kQoGrace`, ERROR line); the **15 s cap** since the click (`kQoCapped`) |
+
+- **The test** (`rcgive::QuickRecordShows`): `expect = base + delta`.
+  - `delta` is +units for a give and -units for a take.
+  - `base` is the units of the row's item in the newest kept record (`coop::BoxKeptSidUnits`) when the row's first request went
+    out. The changes of the other open rows on the same box and item are added to it, so two quick clicks in a row each wait for
+    their own units.
+  - A give is shown once the record holds at least `expect`. A take is shown once it holds at most `max(expect, 0)`.
+  - With no kept record to compare against (`baseHave` 0), the first record goes in, which is the old rule.
+- **Who reports the answer.** `ItShowSettle` (every answer and lapse passes through it) tells the row its answers through
+  `ItQxOpenAnswerNote`, as yes, refused or lapsed. A row whose requests were all refused ends at the answer, so a refusal never
+  waits out the grace (`rcgive::QuickAnsweredNext`).
+- **The grace (4 s)** stays under the request table's 10 s lapse. It covers a writer that says yes but whose record never reaches
+  the units, for example because its own player moved the same item meanwhile. The 3 s / 15 s caps are unchanged and stay absolute.
+- `QuickRowHolds(kQoAwait, …)` is 0. An awaiting row is not "request open", so `ItBoxHasPendingMoves` (loot, snapshots, the
+  parity push) is not held by it. Only the two record applies read it, through `ItQxAwaitHolds`.
+
+### B. The cell rule: shown at the cell the request names, or not shown
+
+After the undo and the escrow, `ItShowStart` calls `ItQxShowInBox` for a quick give (`g_qxCellH`, set by `ItRcGiveRun` around its
+`ItCrossTransfer`). That function puts **a copy of the escrowed item into his box at exactly the request's cell**. The copy goes in
+behind the applying guard, so nothing rings and nothing is published. It is placed only by the engine's fit test and is never
+moved elsewhere. The writer places its own object in that cell, so the record that replaces the box changes nothing on screen.
+A shown copy also takes that cell here, so the next click cannot pick it again, which closes the second-free-slot case.
+
+| shape (quick transfer on a box another game writes) | cell | shown here during the flight |
+|---|---|---|
+| give, a **new object** in the box (op 3 off a stack that stays, or op 1 the whole stack), our copy shows the writer's newest record | the cell our engine used, named in the request; the writer places it there | **yes, in exactly that cell** (`kQcShown`) |
+| give of units **onto a stack already in the box** (the engine's merge; also `kPrMergedGive`) | the stack's cell, named; the writer builds a new stack in a cell of its own choosing (`ItOwnerGive` never merges at the build) | **no** (`kQcRise`): it appears when the record brings it |
+| give of a **backpack** (`bagSent`), or into a pack inside the box | named | **no** (`kQcPack`) |
+| give while **our copy is behind** the writer's newest kept record (`BoxShowsNewestRecord` 0) | named, but chosen on an older layout | **no** (`kQcBehind`) |
+| give whose copy could not be made or placed in exactly that cell | named | **no** (`kQcNotMade`) |
+| give that does not show at once at all (`ShowWanted` 0: priced, recreated, keepToday) | named | no, as before |
+| **take** out of his box (into our character or our worn pack) | the cell it is taken from (its source), named | lifted out of that cell at once (the existing show road); our side is ours |
+
+No shape shows an item in a cell this game picked by itself. On a **yes** the copy is left in place
+(`ItQxShowInBoxEnd keep`, `cellKept`) and the writer's record replaces the box. On a **refusal or a lapse** the copy comes out
+again, but only if it is still the object in its cell with the same item (`cellRemoved`). Our units then go back from escrow
+exactly as before.
+
+**Residuals.**
+
+- **The engine's own placement.** It is still visible from the click to the drain (one tick). For a shape marked "no" above, the
+  item then disappears until the writer's record. That gap is the request round trip plus the writer's next record.
+- **A concurrent change by the writer's player.** If they take the named cell in the same instant, the writer moves our item and
+  the record shows it in the other cell. Also, a record whose units of the item do not reach `expect` for that reason holds until
+  the grace (ERROR `awaitGrace`).
+- **A copy left in the box after a yes is only a display.** It is replaced by the record. If the player drags it out before the
+  record lands, that is an ordinary take request of an item the writer holds by then.
+- **Not compiled:** the whole `items.cpp` side (`ItQxShowInBox`, `ItQxShowInBoxEnd`, `ItQxBoxCopyPod`, `ItQxAwaitHolds`,
+  `ItQxAwaitEnd`, `ItQxOpenAnswerNote`, the `ItQxOpenOn` / `ItQxOpenSent` changes, `BoxKeptSidUnits`, `BoxShowsNewestRecord`, the
+  live apply and parity hooks, `itemQuick8`). It was reviewed by hand only. There is no forward declaration inside the anonymous
+  namespace: every new function precedes its callers, and the two `coop` helpers are declared in `items.h`, as `BoxAskOpened` is.
+
 ## Tests
 
 - **New:** `t_inv049_quick_transfer` and `t_inv049_stuck_ask` in `suite_part3.cpp`, registered in `suite.h` / `test_main.cpp`.
@@ -332,6 +418,26 @@ present, this is the case.
   words, `g_qxOpen` and its hooks in `ItRcGiveEnd` / `ItRcGiveDrainPass` / `ItRcGiveRun` / `ItBoxOwnRequestOpen` /
   `ItBoxHasPendingMoves` / `BoxLiveApplyOne`, the `itemQuick7` token). It was reviewed by hand only; CI's VS2010 build is the
   first compile.
+
+- **Eighth pass, run here.** `suite_part3.cpp` compiled whole with `g++ -std=gnu++11` and the MSVC shim, linked with `cfgtext`,
+  `clockmath`, `storemeta` and `writerladder`. Eight tests ran: `t_inv046_handback_merge`, `t_inv047_host_edits`,
+  `t_inv048_arrange`, `t_inv048_arrange_send`, `t_inv049_quick_transfer`, `t_inv049_stuck_ask`, `t_inv049_pack_and_hold` and
+  `t_inv2a_net_diff`. Result: **0 failures**.
+  - New block 5 in `t_inv049_pack_and_hold`:
+    - answered + record unchanged → still holds;
+    - answered + record shows the change → releases;
+    - answered + grace gone → releases;
+    - every request refused → ends at the answer;
+    - a take's test, clamped at 0;
+    - no base → the first record goes in;
+    - the 15 s cap is absolute, and the grace is under 10 s;
+    - the reaper's test;
+    - the log's gen 71 (still 5 units) held `after-request` where the after-request rule alone let it in, and gen 72 (10 units)
+      applied.
+  - New block 6: every `QuickCellRule` case and its name.
+  - **Four mutations** each failed a new test: the record always "shows"; the grace never ends; the answer frees the row as
+    before; a rise is shown.
+- **Not compiled (eighth pass):** the `items.cpp` side, listed in the eighth-pass section. CI's VS2010 build is the first compile.
 
 ## Lines that prove it on the next in-game test (`shared_wastelands_log.txt`)
 
@@ -436,3 +542,31 @@ In the flight window there must be **no** `held=none applied` for that box. `hel
 - Seventh pass: `itemQuick7[packSide,packRefused,holdHeld,holdAnswered,holdCapped,holdFull]`. We want `packSide` > 0 after a pack click, `holdHeld` > 0 during a flight, and `holdCapped` = `holdFull` = 0.
 - `askStuck[rows,boxes]`.
 - `boxLiveHeld[request,…]` should stop climbing.
+
+**Eighth pass, a Shift+Right-Click deposit into his box** (the non-writer's log). The give is shown at once, and the hold runs past
+the answer until the record lands:
+
+```
+[ITEMS] quick transfer give <id> of '580-gamedata.base' x5 into box '1459-…' main <x>,<y>: shown in the box at the cell the request names (the writer places it there) (itemQuick8 cellShown=… cellNotShown=…)
+[BOX] live apply key=1459-… gen=<g> items=5 held=request-open by our quick transfer (sent, waiting for its answer; …)
+[ITEMS] quick transfer in flight on box '1459-…' (a give of '580-gamedata.base'): answered after <N> ms (yes 1, refused 0) - the box's live apply now holds every record that does not show the change yet (held=after-request: at least 10 of '580-gamedata.base'; grace 4000 ms) …
+[BOX] live apply key=1459-… gen=71 items=5 held=after-request by our quick transfer (answered; this record does not show its change yet - it waits for one that does, at most 4000 ms after the answer; itemQuick8 awaitHeld=…) …
+[ITEMS] quick transfer in flight on box '1459-…' (…): ended - the writer's record shows the change <M> ms after the answer (… ms after the click) - it goes in (itemQuick8 awaitShown=…) …
+[BOX] live apply key=1459-… gen=72 items=6 held=none same (boxLiveSame=…)      <- or "held=none applied", with the item in the same cell
+```
+
+- **Proof of A:** `held=after-request … by our quick transfer` continues **after** the `answered after` line, and **no**
+  `held=none applied` for that box comes between the answer and the `record shows the change` line.
+- **Proof of B:** the item is in the box from the click to the end, in the cell named on the `quick transfer give … main <x>,<y>`
+  line. `held=none same` at the record is the cleanest proof: the writer's contents already matched ours, so nothing was laid.
+  `held=none applied` with the item in that cell is also right.
+- A `not shown: …` line names the case (rise, pack, behind, not made). For those the item appears only with the record, in the
+  writer's cell.
+- If the writer refuses: `… was not taken by its writer: the copy shown at … is taken out again` and
+  `its request(s) were refused … nothing to wait for`.
+- If `no record of the writer showed the change within 4000 ms` (ERROR, `awaitGrace`) appears, the writer said yes but its record
+  never reached the units. That is the residual to look at.
+
+**REPORT token (eighth pass):** `itemQuick8[awaitHeld,awaitShown,awaitGrace,awaitRefused,cellShown,cellNotShown,cellRemoved,cellKept]`.
+We want `awaitShown` and `cellShown` > 0 after deposits, and `awaitGrace` = 0. `cellRemoved` > 0 only after a refused or lapsed
+give.
