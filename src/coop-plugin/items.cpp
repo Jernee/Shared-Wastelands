@@ -15813,6 +15813,16 @@ void ItShowSettle(ItPending& p, int ok, int ourHalfDone, int lapsed)
     /* inventory-049 eighth pass: the quick transfer's in-flight entry learns the answer (yes / refused; a lapse is neither), and a give shown
        in his box at its named cell is left to the writer's record on a yes, taken out again on anything else - before the escrow settles */
     if (p.ghostIsBox != 0) ItQxOpenAnswerNote(p.id, (lapsed != 0) ? -1 : (ok != 0 && ourHalfDone != 0) ? 1 : 0);
+    /* eleventh pass: A SUCCESSFUL BOX TRANSFER RE-ASKS TOO. Refusals and lapses always re-asked, so a failed
+       move left this game with a fresh copy; a successful one did not, so while the player kept clicking the
+       copy drifted behind the writer's layout. The next click then chose a cell the writer had already taken,
+       which is why a remainder landed in a later cell - and, the copy being stale, was not drawn locally at
+       all until his record arrived. One ask per settle keeps the layout current between clicks. */
+    /* Only when NOTHING of it is on screen (p.qxBoxObj == 0): an ask can replace the box's contents, and on a
+       shown copy that replace is the vanish this work exists to stop. A merge onto a stack, or a cell that
+       could not be taken, shows nothing - so refreshing there costs no flicker and fixes the next click. */
+    if (p.ghostIsBox != 0 && ok != 0 && ourHalfDone != 0 && lapsed == 0 && p.qxBoxObj == 0 && p.ghostBoxKey[0] != 0)
+        (void)ItParityAskOne(std::string(p.ghostBoxKey));
     if (p.qxBoxObj != 0)
         ItQxShowInBoxEnd(p, (p.showKind == coopshow::kShowGive
                              && coopshow::SettleAction(p.showKind, ok, ourHalfDone, p.showHolderMoved, p.showAbsorbed) == coopshow::kStDestroy) ? 1 : 0);
