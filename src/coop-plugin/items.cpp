@@ -4666,6 +4666,7 @@ const int kQoCap = 2 * kRcRowCap;
 struct ItQxOpen { int state; char key[kBoxKeyCap]; DWORD at; int give; char sid[kSidCap]; int idN; unsigned int ids[kRcPieceCap]; };
 ItQxOpen g_qxOpen[kQoCap];
 long long g_qxOpenFull = 0;
+long long g_qxOpenReaped = 0;   /* slots freed by the sweep in ItQxOpenNew (a click refused / never answered) */
 long long g_qxOpenLines = 0;
 inline int ItQxOpenSay() { ++g_qxOpenLines; return rcgive::SayNth(g_qxOpenLines); }
 std::string ItQxOpenHead(const ItQxOpen& o)
@@ -4677,6 +4678,22 @@ std::string ItQxOpenHead(const ItQxOpen& o)
 int ItQxOpenNew(const char* key, int give, const char* sid)
 {
     if (key == 0 || key[0] == 0) return 0;
+    /* A slot nobody released - a refused click, or a request the writer never answered - must not sit
+       on kQoCap for the rest of the session: 32 of them would switch the hold off for every box until
+       teardown, and the player would see every deposit flicker again. Reap finished and over-age
+       entries here, where a new click can still be served. */
+    {
+        const DWORD nowMs = ::GetTickCount();
+        for (int i = 0; i < kQoCap; ++i)
+        {
+            ItQxOpen& o = g_qxOpen[i];
+            if (o.state == rcgive::kQoFree) continue;
+            const unsigned int age = (unsigned int)(nowMs - o.at);
+            const int live = (o.state == rcgive::kQoRecorded) ? (age < rcgive::kQoRecordedCapMs)
+                           : (o.state == rcgive::kQoSent) ? (age < rcgive::kQoSentCapMs) : 0;
+            if (live == 0) { std::memset(&o, 0, sizeof(o)); ++g_qxOpenReaped; }
+        }
+    }
     for (int i = 0; i < kQoCap; ++i)
     {
         ItQxOpen& o = g_qxOpen[i];
