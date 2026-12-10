@@ -4793,7 +4793,13 @@ void ItQxOpenAnswerNote(unsigned int id, int yes)
                    that click for the whole grace). */
                 if (o.okN + o.noN >= o.idN)
                 {
-                    if (rcgive::QuickAnsweredNext(o.okN, o.noN) == rcgive::kQoFree) { std::memset(&o, 0, sizeof(o)); ++g_qxOpenReaped; }
+                    /* tenth pass: a TAKE never waits for the record. Its change is already visible here - the units
+                       left the box in this game's copy - so holding the mirror only keeps showing what has gone. In
+                       game every take stalled (the writer's record lags by seconds, so 6 wanted 1 and never saw it)
+                       and several takes in a row stacked their waits: the box froze for far longer than before.
+                       The hold exists for a GIVE, whose units sit in escrow and would otherwise be invisible. */
+                    if (o.give == 0 || rcgive::QuickAnsweredNext(o.okN, o.noN) == rcgive::kQoFree)
+                    { std::memset(&o, 0, sizeof(o)); ++g_qxOpenReaped; }
                     else { o.state = rcgive::kQoAwait; o.awaitAt = (::GetTickCount() != 0) ? ::GetTickCount() : 1; }
                 }
                 return;
