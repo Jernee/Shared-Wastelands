@@ -4797,7 +4797,9 @@ void ItQxOpenAnswerNote(unsigned int id, int yes)
                        left the box in this game's copy - so holding the mirror only keeps showing what has gone. In
                        game every take stalled (the writer's record lags by seconds, so 6 wanted 1 and never saw it)
                        and several takes in a row stacked their waits: the box froze for far longer than before.
-                       The hold exists for a GIVE, whose units sit in escrow and would otherwise be invisible. */
+                       The hold exists for a GIVE, whose units sit in escrow and would otherwise be invisible - and, eleventh
+                       pass, only when that give's copy was actually SHOWN in the box (an empty box, a free cell); a merge onto
+                       a stack already there shows nothing, so nothing needs protecting and the row ends here too. */
                     if (rcgive::QuickAnsweredNext(o.give, o.shownN, o.okN, o.noN) == rcgive::kQoFree)
                     { std::memset(&o, 0, sizeof(o)); ++g_qxOpenReaped; }
                     else { o.state = rcgive::kQoAwait; o.awaitAt = (::GetTickCount() != 0) ? ::GetTickCount() : 1; }
@@ -4849,7 +4851,7 @@ const int kQxRecorded = 0, kQxRefNotThisRoad = 1, kQxRefUnread = 2, kQxRefFull =
           kQxPassNotThisRoad = 12, kQxPassRowOpen = 13, kQxRefUnreadSide = 14, kQxUnknownBox = 15, kQxPackSide = 16, kQxPackRefused = 17,
           kQxRowHeld = 18, kQxRowAnswered = 19, kQxRowCapped = 20,
           kQxAwaitHeld = 21, kQxAwaitShown = 22, kQxAwaitGrace = 23, kQxAwaitRefused = 24, kQxCellShown = 25, kQxCellNot = 26,
-          kQxCellRemoved = 27, kQxCellKept = 28, kQxCount = 29;
+          kQxCellRemoved = 27, kQxCellKept = 28, kQxAwaitNoWait = 29, kQxCount = 30;
 /* eighth pass: itemQuick8[awaitHeld,awaitShown,awaitGrace,awaitRefused,cellShown,cellNotShown,cellRemoved,cellKept] - records (live
    apply or parity open answer) held because an answered row's change is not in them yet; rows released because a record showed it /
    because the 4 s grace ran out; rows ended at the answer because every request was refused; gives shown in the box at their named
@@ -31533,10 +31535,19 @@ int ItQxOpenOn(const std::string& key, int* stateOut)
         {
             ++g_qx[kQxRowAnswered];
             if (rcgive::QuickAnsweredNext(o.give, o.shownN, o.okN, o.noN) == rcgive::kQoFree)
-            {   /* every request refused: the writer's record will not change for it - nothing to wait for */
-                ++g_qx[kQxAwaitRefused];
-                ItQxOpenEnd(i + 1, ("its request(s) were refused after " + N((long long)age) + " ms - nothing to wait for in the writer's record"
-                                   " (itemQuick hold[answered]=" + N(g_qx[kQxRowAnswered]) + " awaitRefused=" + N(g_qx[kQxAwaitRefused]) + ")").c_str());
+            {
+                /* ELEVENTH PASS: three different rows end here now, and the line must say which. Each request refused
+                   (nothing will ever change in the writer's record); a TAKE (its units have left this game's copy);
+                   a GIVE with nothing shown (a merge onto a stack already in the box - no copy on screen to keep).
+                   Said as a refusal when it was not is a lie in the log and a wrong number in the report. */
+                const int refusedAll = (o.okN == 0 && o.noN > 0) ? 1 : 0;
+                const char* const whyEnd = (refusedAll != 0) ? "every request refused"
+                                        : (o.give == 0) ? "a take - its units have already left this game's copy of the box"
+                                        : "nothing of it was shown in the box (a merge onto a stack already there)";
+                if (refusedAll != 0) ++g_qx[kQxAwaitRefused]; else ++g_qx[kQxAwaitNoWait];
+                ItQxOpenEnd(i + 1, (std::string("ends at its answer after ") + N((long long)age) + " ms: " + whyEnd
+                                   + " (itemQuick hold[answered]=" + N(g_qx[kQxRowAnswered]) + " awaitRefused=" + N(g_qx[kQxAwaitRefused])
+                                   + " awaitNoWait=" + N(g_qx[kQxAwaitNoWait]) + ")").c_str());
                 continue;
             }
             /* eighth pass: NOT freed at the answer - the writer's next record may still carry the old contents. It waits for a record

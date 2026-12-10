@@ -773,8 +773,10 @@ inline int QuickAwaitEnd(int recordShows, int allYes, unsigned int awaitMs, unsi
     if (awaitMs >= kQoAwaitGraceMs) return kQoGrace;
     return kQoHolds;
 }
-/* an answered row: answeredOk the requests answered yes, answeredNo those refused (a lapse counts neither). Every request refused:
-   nothing will change in the writer's record, so the row ends now (kQoFree). Anything else waits for the record (kQoAwait). */
+/* an answered row: give 1 for a give into the box, 0 for a take; shown how many of its gives were shown in the box;
+   answeredOk the requests answered yes, answeredNo those refused (a lapse counts neither). kQoFree - end at the answer - for a
+   take, for a give with nothing shown, or when every request was refused; otherwise kQoAwait: the row waits for the writer's
+   record to show the change. */
 inline int QuickAnsweredNext(int give, int shown, int answeredOk, int answeredNo)
 {
     /* tenth pass: a TAKE ends at its answer - the units have already left this game's copy of the box, so a hold
