@@ -31502,7 +31502,8 @@ int ItQxOpenOn(const std::string& key, int* stateOut)
         const unsigned int age = (unsigned int)(now - o.at);
         if (o.state == rcgive::kQoAwait)
         {   /* eighth pass: answered, waiting for the record - not "request open"; only the clock is read here (ItQxAwaitHolds tests records) */
-            const int aEnd = rcgive::QuickAwaitEnd(0, (unsigned int)(now - o.awaitAt), age);
+            const int allYes = (o.okN > 0 && o.noN == 0) ? 1 : 0;
+            const int aEnd = rcgive::QuickAwaitEnd(0, allYes, (unsigned int)(now - o.awaitAt), age);
             if (aEnd != rcgive::kQoHolds) ItQxAwaitEnd(i + 1, aEnd, age);
             continue;
         }
@@ -31577,7 +31578,8 @@ int ItQxAwaitHolds(const std::string& key, const std::vector<cooppar::ParityItem
                      + ", baseline " + N(o.baseUnits) + " (read=" + N((long long)o.baseHave) + "), record of this sid now "
                      + N(rec) + " -> does not show it yet, answered " + N((long long)((now - o.awaitAt)))
                      + " ms ago (itemQuick holdSay=" + N(g_qx[kQxAwaitHeld]) + ")");
-        const int end = rcgive::QuickAwaitEnd(shows, (unsigned int)(now - o.awaitAt), age);
+        const int allYes = (o.okN > 0 && o.noN == 0) ? 1 : 0;
+        const int end = rcgive::QuickAwaitEnd(shows, allYes, (unsigned int)(now - o.awaitAt), age);
         if (end == rcgive::kQoHolds) { holds = 1; continue; }
         ItQxAwaitEnd(i + 1, end, age);
     }

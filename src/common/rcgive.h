@@ -761,10 +761,15 @@ inline int QuickRecordShows(int give, int baseHave, long long baseUnits, long lo
 }
 /* an awaiting row against one record (recordShows: QuickRecordShows of that record; 0 when there is no record to test, only the clock):
    kQoHolds, kQoShown (released by the record), kQoGrace (the grace ran out), kQoCapped (the absolute cap since the click) */
-inline int QuickAwaitEnd(int recordShows, unsigned int awaitMs, unsigned int ageMs)
+inline int QuickAwaitEnd(int recordShows, int allYes, unsigned int awaitMs, unsigned int ageMs)
 {
     if (ageMs >= kQoSentCapMs) return kQoCapped;
     if (recordShows != 0) return kQoShown;
+    /* ninth pass: a row whose requests were ALL answered yes waits for the writer's record for the whole
+       cap, not for the grace. In game its record was still stale 3.9 s after a yes - the grace expired, a
+       copy without the item went in, and the item vanished until a good record came. The grace is for a
+       row with a refusal in it: no record will ever show that change. */
+    if (allYes != 0) return kQoHolds;
     if (awaitMs >= kQoAwaitGraceMs) return kQoGrace;
     return kQoHolds;
 }

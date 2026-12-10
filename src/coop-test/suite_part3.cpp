@@ -9704,19 +9704,19 @@ void t_inv049_pack_and_hold()
         if (QuickRowHolds(kQoAwait, 0, 100u) != 0 || QuickRowHolds(kQoAwait, 1, 100u) != 0) Fail("await: not request-open (held=after-request instead)");
         /* the log: the box held 5 of '580-gamedata.base' (record gen 70), we gave 5 - the record must hold 10 */
         if (QuickRecordShows(1, 1, 5, 5, 5) != 0) Fail("await: answered + record unchanged - does not show it");
-        if (QuickAwaitEnd(QuickRecordShows(1, 1, 5, 5, 5), 60u, 1400u) != kQoHolds) Fail("await: answered + record unchanged - still holds");
+        if (QuickAwaitEnd(QuickRecordShows(1, 1, 5, 5, 5), 1, 60u, 1400u) != kQoHolds) Fail("await: answered + record unchanged - still holds");
         if (QuickRecordShows(1, 1, 5, 9, 5) != 0) Fail("await: a record with only part of the units does not show it");
         if (QuickRecordShows(1, 1, 5, 10, 5) != 1 || QuickRecordShows(1, 1, 5, 12, 5) != 1) Fail("await: the record holds the units - shows it");
-        if (QuickAwaitEnd(QuickRecordShows(1, 1, 5, 10, 5), 1300u, 2700u) != kQoShown) Fail("await: answered + record shows the change - releases");
+        if (QuickAwaitEnd(QuickRecordShows(1, 1, 5, 10, 5), 1, 1300u, 2700u) != kQoShown) Fail("await: answered + record shows the change - releases");
         /* a take of 3 off 7: shown at 4 or below, never below 0 */
         if (QuickRecordShows(0, 1, 7, 7, 3) != 0 || QuickRecordShows(0, 1, 7, 5, 3) != 0) Fail("await: a take not yet in the record");
         if (QuickRecordShows(0, 1, 7, 4, 3) != 1 || QuickRecordShows(0, 1, 2, 0, 3) != 1) Fail("await: a take in the record (clamped at 0)");
         /* nothing kept to compare with: the first record goes in (the old rule); nothing asked: nothing to wait for */
         if (QuickRecordShows(1, 0, 0, 0, 5) != 1 || QuickRecordShows(1, 1, 5, 5, 0) != 1) Fail("await: no base / no units - the record goes in");
         /* the grace: a change the writer refused outright (or never applies) does not hold the box for long */
-        if (QuickAwaitEnd(0, kQoAwaitGraceMs - 1u, 3000u) != kQoHolds) Fail("await: inside the grace - holds");
-        if (QuickAwaitEnd(0, kQoAwaitGraceMs, 5000u) != kQoGrace) Fail("await: answered + grace gone - releases");
-        if (QuickAwaitEnd(0, 100u, kQoSentCapMs) != kQoCapped || QuickAwaitEnd(1, 100u, kQoSentCapMs) != kQoCapped) Fail("await: the 15 s cap is absolute");
+        if (QuickAwaitEnd(0, 0, kQoAwaitGraceMs - 1u, 3000u) != kQoHolds) Fail("await: inside the grace - holds");
+        if (QuickAwaitEnd(0, 0, kQoAwaitGraceMs, 5000u) != kQoGrace) Fail("await: answered + grace gone - releases");
+        if (QuickAwaitEnd(0, 1, 100u, kQoSentCapMs) != kQoCapped || QuickAwaitEnd(1, 1, 100u, kQoSentCapMs) != kQoCapped) Fail("await: the 15 s cap is absolute");
         if (kQoAwaitGraceMs >= 10000u || kQoAwaitGraceMs == 0u) Fail("await: the grace stays under the request table's 10 s lapse");
         /* the reaper keeps an awaiting row only inside the grace and the cap */
         if (QuickRowLive(kQoAwait, 2000u, 100u) != 1 || QuickRowLive(kQoAwait, 2000u, kQoAwaitGraceMs) != 0 || QuickRowLive(kQoAwait, kQoSentCapMs, 0u) != 0)
@@ -9728,11 +9728,11 @@ void t_inv049_pack_and_hold()
         using namespace coopbrec;
         const int after71 = BoxLiveAfterRequest(1, 71u, 70u, 60u);
         if (after71 != 0) Fail("await: (the case) the after-request rule alone would let gen 71 in");
-        const int await71 = (QuickAwaitEnd(QuickRecordShows(1, 1, 5, 5, 5), 60u, 120u) == kQoHolds) ? 1 : 0;
+        const int await71 = (QuickAwaitEnd(QuickRecordShows(1, 1, 5, 5, 5), 1, 60u, 120u) == kQoHolds) ? 1 : 0;
         if (BoxLiveChoice(1, 69u, 71u, 0, 0, 0, (after71 != 0 || await71 != 0) ? 1 : 0, 0) != kBlvHoldAfterRequest)
             Fail("await: gen 71 without the item waits (held=after-request)");
         /* 115.22: gen 72 with the item - shown, released, applied */
-        const int await72 = (QuickAwaitEnd(QuickRecordShows(1, 1, 5, 10, 5), 1300u, 1360u) == kQoHolds) ? 1 : 0;
+        const int await72 = (QuickAwaitEnd(QuickRecordShows(1, 1, 5, 10, 5), 1, 1300u, 1360u) == kQoHolds) ? 1 : 0;
         if (await72 != 0 || BoxLiveChoice(1, 69u, 72u, 0, 0, 0, (BoxLiveAfterRequest(1, 72u, 70u, 1300u) != 0 || await72 != 0) ? 1 : 0, 0) != kBlvApply)
             Fail("await: gen 72 with the item applies");
     }
