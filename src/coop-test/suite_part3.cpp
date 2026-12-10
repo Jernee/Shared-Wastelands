@@ -9618,5 +9618,83 @@ void t_inv049_stuck_ask()
             Fail("box: a pending move / a cursor item still holds it");
     }
 }
+/* inventory-049 seventh pass: A WORN PACK IS A WINDOW THIS GAME CAN OWN (rcgive::PackSideOf, PackPieceCounts, the click's shape and gate
+   with the pack read as its character's side), and A BOX MUST NOT FLICKER WHILE OUR OWN QUICK TRANSFER IS IN FLIGHT (rcgive::QuickRowHolds /
+   QuickRowEnd feeding coopbrec::BoxLiveChoice's request-open hold, then BoxLiveAfterRequest). */
+void t_inv049_pack_and_hold()
+{
+    using namespace rcgive;
+    /* 1. the pack's case */
+    if (PackSideOf(1, 1, 1, 0, 0) != kPkChar) Fail("pack: on a character - that character's side");
+    if (PackSideOf(1, 0, 0, 0, 0) != kPkUnparented || PackSideOf(1, 0, 1, 0, 0) != kPkUnparented)
+        Fail("pack: in no inventory (on the ground, filled on a copy before placement) - unparented, whatever else reads");
+    if (PackSideOf(1, 1, 0, 1, 0) != kPkInPack) Fail("pack: inside another pack - named as nested");
+    if (PackSideOf(1, 1, 1, 0, 1) != kPkInBox) Fail("pack: inside a box - not a character's");
+    if (PackSideOf(1, 1, 0, 0, 0) != kPkNoParent) Fail("pack: nothing holds it - no parent");
+    if (PackSideOf(0, 1, 1, 0, 0) != kPkOffMain) Fail("pack: off the main thread - not walked");
+    {
+        const int all[] = { kPkChar, kPkUnparented, kPkInPack, kPkInBox, kPkNoParent, kPkOffMain, kPkNotPack };
+        for (int i = 0; i < 7; ++i) if (std::string(PackSideName(all[i])) == "?") Fail("pack: every case has a name for the refusal line");
+        if (std::string(PackSideName(kPkUnparented)).find("ground") == std::string::npos) Fail("pack: the unparented case says the ground");
+    }
+    /* 2. the click, with the pack read as its wearer's side (srcRead/dstRead 1, the wearer's uid deciding ours) */
+    {
+        /* our character's pack -> his box: a GIVE (source section and cell: the pack's, e.g. backpack_content 5,7) */
+        const int give = ClickShapeRead(1, 1, 1, 0);
+        if (give != kQsGive) Fail("pack click: our pack -> his box is a give");
+        if (ClickAct(ClickGate(1, give, 1, 1, 1), 1, give, 1, 0) != kQaGo) Fail("pack click: the give goes (recorded)");
+        /* his box -> our character's pack: a TAKE */
+        const int take = ClickShapeRead(1, 1, 0, 1);
+        if (take != kQsTake) Fail("pack click: his box -> our pack is a take");
+        if (ClickAct(ClickGate(1, take, 1, 1, 1), 1, take, 1, 0) != kQaGo) Fail("pack click: the take goes (recorded)");
+        /* the engine's follow-up call of the same shift-click (the item is gone): passes on the open row */
+        if (ClickAct(ClickGate(1, give, 0, 1, 1), 1, give, 0, 1) != kQaPassRowOpen) Fail("pack click: a follow-up call passes on its row");
+        /* a pack that names no character (unparented, nested, in a box): unread - refused on his box, as the sixth pass */
+        const int un = ClickShapeRead(0, 1, 0, 0);
+        if (un != kQsUnreadSide || ClickAct(ClickGate(1, un, 1, 1, 1), 1, un, 1, 0) != kQaRefuse) Fail("pack click: a pack with no parent is refused");
+        if (ClickAct(ClickGate(0, un, 1, 1, 1), 0, un, 1, 0) != kQaGo) Fail("pack click: no box another game writes - goes as before");
+        /* a pack worn by a character this game does not run, against his box: both read, neither ours - not this road (passes) */
+        const int none = ClickShapeRead(1, 1, 0, 0);
+        if (none != kQsNotThisRoad || ClickAct(ClickGate(1, none, 1, 1, 1), 1, none, 1, 0) != kQaPassNotThisRoad) Fail("pack click: their pack - not ours");
+    }
+    /* 3. a take of 3 units into our pack: the changes inside THAT pack are the click's pieces, a change in another pack is not */
+    {
+        if (PackPieceCounts(0, 0, 0) != 1 || PackPieceCounts(0, 1, 0) != 1) Fail("pieces: a change outside any pack counts as before");
+        if (PackPieceCounts(1, 1, 1) != 1) Fail("pieces: a change inside the row's own pack counts");
+        if (PackPieceCounts(1, 1, 0) != 0) Fail("pieces: a change inside another pack of the same character - not counted (back road)");
+        if (PackPieceCounts(1, 0, 0) != 0) Fail("pieces: a pack change against a character's own window - not counted, as before");
+        if (PackPieceCounts(2, 1, 1) != 0 || PackPieceCounts(2, 2, 1) != 0) Fail("pieces: two levels down - never counted");
+        Piece pc[4];
+        int count = 0;
+        const unsigned long long obj = 0x88ULL;
+        if (AddEntry(pc, &count, 4, obj, 0, 3, 0, PackPieceCounts(1, 1, 1) != 0 ? 0 : 1) != 1) Fail("pieces: the pack's new object counted");
+        const int same[1] = { 1 };
+        if (count != 1 || Decide(3, 1, 0, pc, count, same) != kPair) Fail("pieces: the take into our pack is paired (a request, not the back road)");
+        int c2 = 0;
+        if (AddEntry(pc, &c2, 4, obj, 0, 3, 0, PackPieceCounts(1, 1, 0) != 0 ? 0 : 1) != 0) Fail("pieces: another pack's object is not counted");
+    }
+    /* 4. the hold: a quick transfer on his box, from the click to the answer */
+    {
+        if (QuickRowHolds(kQoRecorded, 0, 0u) != 1 || QuickRowHolds(kQoRecorded, 0, kQoRecordedCapMs - 1u) != 1) Fail("hold: a recorded row holds");
+        if (QuickRowHolds(kQoSent, 1, 2000u) != 1) Fail("hold: a sent row with its request open holds");
+        if (QuickRowHolds(kQoSent, 0, 2000u) != 0 || QuickRowEnd(kQoSent, 0, 2000u) != kQoAnswered) Fail("hold: the answer releases it");
+        if (QuickRowHolds(kQoRecorded, 0, kQoRecordedCapMs) != 0 || QuickRowEnd(kQoRecorded, 0, kQoRecordedCapMs) != kQoCapped)
+            Fail("hold: a recorded row never drained ends by the clock");
+        if (QuickRowHolds(kQoSent, 1, kQoSentCapMs) != 0 || QuickRowEnd(kQoSent, 1, kQoSentCapMs) != kQoCapped) Fail("hold: a sent row never answered ends by the clock");
+        if (QuickRowHolds(kQoFree, 1, 0u) != 0 || QuickRowEnd(kQoFree, 0, 0u) != kQoGone) Fail("hold: nothing in flight - no hold");
+        if (kQoSentCapMs <= 10000u) Fail("hold: the sent cap outlives the request table's 10 s lapse");
+        using namespace coopbrec;
+        /* the log's box: this game's copy gen 41 (our give shown), the writer's record gen 42 (without the item) arrives mid-flight */
+        if (BoxLiveChoice(1, 41u, 42u, QuickRowHolds(kQoRecorded, 0, 50u), 0, 0, 0, 0) != kBlvHoldRequest) Fail("hold: recorded - the record waits (request-open)");
+        if (BoxLiveChoice(1, 41u, 42u, QuickRowHolds(kQoSent, 1, 1300u), 0, 0, 0, 0) != kBlvHoldRequest) Fail("hold: sent - the record waits (request-open)");
+        /* the answer lands: the request-open hold is off; gen 42 was kept while it was open (openGen 42), so it waits for a newer one ... */
+        const int open = QuickRowHolds(kQoSent, 0, 3600u);
+        if (BoxLiveChoice(1, 41u, 42u, open, 0, 0, BoxLiveAfterRequest(1, 42u, 42u, 100u), 0) != kBlvHoldAfterRequest) Fail("hold: after the answer, the stale record waits");
+        /* ... and the writer's record after it served the request goes in */
+        if (BoxLiveChoice(1, 41u, 45u, open, 0, 0, BoxLiveAfterRequest(1, 45u, 42u, 1500u), 0) != kBlvApply) Fail("hold: released - the newer record applies");
+        /* a box we merely mirror, nothing in flight: applies as now */
+        if (BoxLiveChoice(1, 41u, 42u, QuickRowHolds(kQoFree, 0, 0u), 0, 0, BoxLiveAfterRequest(0, 42u, 0u, 0u), 0) != kBlvApply) Fail("hold: nothing open - applies");
+    }
+}
 
 }   /* namespace suite */

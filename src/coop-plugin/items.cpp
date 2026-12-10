@@ -4649,11 +4649,80 @@ void LootRelPlace(int stage, void* before, void* after);
 const int kRcRowCap = 16, kRcPieceCap = 32;   /* kRcPieceCap: a row's calls - one unit and at most one destination object each */
 const int kRcRefusedResult = 11;   /* TradeResult 0xB - the engine's own refusal when a side has no inventory (decomp_713150 :297) */
 struct ItRcGiveRow { int used; int net; int part; int give; void* ourCh; unsigned int ourUid; void* item; char section[kSecCap]; int x, y; int units; int gone;
-                     int calls; LONG lo, hi; ItEntry fe; ItEntry src; ItEntry dst; int heldBox; };   /* net 1: built by the net (ItRcNetPass), not a click;
+                     int calls; LONG lo, hi; ItEntry fe; ItEntry src; ItEntry dst; int heldBox; int qxOpen; };   /* net 1: built by the net (ItRcNetPass), not a click;
                                                                                         part 1: one object of a T-932 split give;
                                                                                         heldBox (inventory-049): a click on a box another
-                                                                                        game writes (its verdict at the click) */
+                                                                                        game writes (its verdict at the click);
+                                                                                        qxOpen (seventh pass): its in-flight entry
+                                                                                        (g_qxOpen index + 1, 0 none) */
 ItRcGiveRow g_rcRow[kRcRowCap];
+/* inventory-049 seventh pass: THIS GAME'S QUICK TRANSFERS IN FLIGHT, PER BOX (rcgive::QuickRowHolds). One entry per click row on a box
+   another game writes: opened when the row is recorded (ItRcGiveEnd), sent when the drain's job asks the writer (ItRcGiveRun notes the
+   g_pend ids its requests opened), ended when the last of those is answered (gone from g_pend), when the row did not become a request
+   (not a job, the back road), or by the clock. While one is open on a box, ItBoxOwnRequestOpen answers 1, so the box's live apply
+   holds (coopbrec::kBlvHoldRequest) and BoxLiveAskTrack starts its after-request wait when it ends. A box with nothing in flight is
+   never held by this. MAIN THREAD (the click detour and the drain). */
+const int kQoCap = 2 * kRcRowCap;
+struct ItQxOpen { int state; char key[kBoxKeyCap]; DWORD at; int give; char sid[kSidCap]; int idN; unsigned int ids[kRcPieceCap]; };
+ItQxOpen g_qxOpen[kQoCap];
+long long g_qxOpenFull = 0;
+long long g_qxOpenLines = 0;
+inline int ItQxOpenSay() { ++g_qxOpenLines; return rcgive::SayNth(g_qxOpenLines); }
+std::string ItQxOpenHead(const ItQxOpen& o)
+{
+    return "[ITEMS] quick transfer in flight on box '" + std::string(o.key) + "' (a " + std::string(o.give != 0 ? "give" : "take") + " of '"
+           + std::string(o.sid) + "')";
+}
+/* 1-based handle of a new entry, 0 = none free (said, at most the first 20 and every 100th) */
+int ItQxOpenNew(const char* key, int give, const char* sid)
+{
+    if (key == 0 || key[0] == 0) return 0;
+    for (int i = 0; i < kQoCap; ++i)
+    {
+        ItQxOpen& o = g_qxOpen[i];
+        if (o.state != rcgive::kQoFree) continue;
+        std::memset(&o, 0, sizeof(o));
+        std::strncpy(o.key, key, kBoxKeyCap - 1);
+        std::strncpy(o.sid, (sid != 0) ? sid : "", kSidCap - 1);
+        o.give = give; o.at = ::GetTickCount(); o.state = rcgive::kQoRecorded;
+        BoxAskOpened(o.key);   /* the after-request wait's generation is taken now, at the click (BoxLiveAskTrack keeps it while open) */
+        if (ItQxOpenSay() != 0)
+            DebugLog(ItQxOpenHead(o) + ": the row is open - the box's live apply holds the writer's records until its answer (request-open)");
+        return i + 1;
+    }
+    ++g_qxOpenFull;
+    if (rcgive::SayNth(g_qxOpenFull) != 0)
+        ErrorLog("[ITEMS] quick transfer on box '" + std::string(key) + "': no in-flight entry free (" + N((long long)kQoCap) + ") - the box's"
+                 " live apply is held only by the request table for this click (itemQuick holdFull=" + N(g_qxOpenFull) + ")");
+    return 0;
+}
+void ItQxOpenEnd(int h, const char* why)
+{
+    if (h <= 0 || h > kQoCap) return;
+    ItQxOpen& o = g_qxOpen[h - 1];
+    if (o.state == rcgive::kQoFree) return;
+    if (ItQxOpenSay() != 0) DebugLog(ItQxOpenHead(o) + ": ended - " + std::string(why) + " (the box's live apply no longer waits for it)");
+    o.state = rcgive::kQoFree;
+}
+/* the drain's job asked the writer: request `id` (a g_pend row on the box) is this entry's */
+void ItQxOpenSent(int h, unsigned int id)
+{
+    if (h <= 0 || h > kQoCap) return;
+    ItQxOpen& o = g_qxOpen[h - 1];
+    if (o.state == rcgive::kQoFree) return;
+    if (o.idN < kRcPieceCap) o.ids[o.idN++] = id;
+    if (o.state != rcgive::kQoSent && ItQxOpenSay() != 0)
+        DebugLog(ItQxOpenHead(o) + ": request " + N((long long)id) + " sent - the box's live apply holds until it is answered");
+    o.state = rcgive::kQoSent;
+}
+/* the job ran: an entry that sent nothing never will */
+void ItQxOpenSettle(int h)
+{
+    if (h <= 0 || h > kQoCap) return;
+    if (g_qxOpen[h - 1].state == rcgive::kQoRecorded) ItQxOpenEnd(h, "the row's job sent no request (its units took the back road, or nothing was paired)");
+}
+void ItQxOpenClearAll() { for (int i = 0; i < kQoCap; ++i) g_qxOpen[i].state = rcgive::kQoFree; }
+int ItQxOpenOn(const std::string& key, int* stateOut);   /* defined below g_pend (the answer is a request gone from it) */
 /* rcGive[rows,give,take,pieces,back,backFailed,refusedFull,none,notMoved,fellBack,ground,refusedOffMain,flushed,unitsLeft]: rows
    recorded; rows given / taken through the other game; pieces asked; rows whose units took the back road; back-road steps that failed
    (logged ERROR); clicks refused for want of a row (or a full row); rows that were not this road (everything as before); calls that
@@ -4677,9 +4746,10 @@ const int kRcRows = 0, kRcGive = 1, kRcTake = 2, kRcPiece = 3, kRcBack = 4, kRcB
 long long g_rcGiveN[kRcCount] = { 0 };
 struct ItRcGiveArm { int armed; int refuseOffMain; int give; void* ourCh; unsigned int ourUid; void* item; ::InventorySection* sec; char section[kSecCap];
                      int x, y; int qtyBefore; LONG lo; ItEntry fe; ItEntry src; ItEntry dst;
-                     int heldBox; char heldKey[kBoxKeyCap]; int shape; int srcRead, dstRead; };   /* inventory-049: the box another game writes
+                     int heldBox; char heldKey[kBoxKeyCap]; int shape; int srcRead, dstRead; int srcPack, dstPack; };   /* inventory-049: the box another game writes
                                                                                                    (either window), the click's shape, which
-                                                                                                   windows were read */
+                                                                                                   windows were read; seventh pass: each window's
+                                                                                                   pack case (rcgive::PackSideOf, kPkNotPack none) */
 /* inventory-049: itemQuick[recorded,refusedNotThisRoad,refusedUnread,refusedFull,refusedOffMain,rowsNotJob,putBack,lost,escaped] - clicks
    on a box another game writes: recorded (each call); refused before the engine moved anything, by reason (rcgive::ClickGate); rows of
    such clicks that did not become a job at the drain; units put back onto our stack (rcgive::DroppedRowBack kDbRaise); rows whose units
@@ -4688,7 +4758,12 @@ struct ItRcGiveArm { int armed; int refuseOffMain; int give; void* ourCh; unsign
    not a job whose box copy was re-read from its writer (kDbReask); take rows whose units stand on our character (kDbStands, ERROR). */
 const int kQxRecorded = 0, kQxRefNotThisRoad = 1, kQxRefUnread = 2, kQxRefFull = 3, kQxRefOffMain = 4, kQxNotJob = 5, kQxPutBack = 6,
           kQxLost = 7, kQxEscaped = 8, kQxTakeRides = 9, kQxTakeReask = 10, kQxTakeStands = 11,
-          kQxPassNotThisRoad = 12, kQxPassRowOpen = 13, kQxRefUnreadSide = 14, kQxUnknownBox = 15, kQxCount = 16;
+          kQxPassNotThisRoad = 12, kQxPassRowOpen = 13, kQxRefUnreadSide = 14, kQxUnknownBox = 15, kQxPackSide = 16, kQxPackRefused = 17,
+          kQxRowHeld = 18, kQxRowAnswered = 19, kQxRowCapped = 20, kQxCount = 21;
+/* seventh pass: itemQuick pack[side,refused] - pack windows read as their character's side (rcgive::kPkChar) / pack windows that named
+   no character (another rcgive::PackSideOf case; said on the REFUSED line when his box is in the other window, else on its own line,
+   at most once a minute). hold[held,answered,capped] - live applies of a box held by an open quick-transfer row of ours
+   (rcgive::QuickRowHolds); rows that stopped holding because their last request was answered / because the clock capped them. */
 /* fifth pass: itemQuick passed[notThisRoad,rowOpen] - calls on a box another game writes the gate said no to that passed through
    untouched (rcgive::ClickAct): not this game's to move; the engine's follow-up call for a click already recorded. kQxRefNotThisRoad
    is no longer counted (such a call passes). Their Info line: at most once a minute (g_qxPassLineAt). */
@@ -4711,14 +4786,63 @@ inline int ItQxErrSay(int kind) { if (kind < 0 || kind >= kQxCount) kind = kQxNo
 bool ItObj(const void* p);                                          /* defined below */
 int ItGetAtPod(::InventorySection* sec, int x, int y, void** out);   /* defined below */
 int ItSlotInSectionWhy(::InventorySection* sec, int x, int y);     /* defined below */
-/* A window's inventory as the item hooks address it: a character, or a box. 0 = neither (a pack, a shop's stand-in, unread). */
-int ItRcSide(void* gui, ItEntry* e, void** invOut)
+int ItBagResolveEntry(ItEntry* e);   /* defined below (bag23 part 2): a pack entry -> its parent character / box, with the path */
+int g_bagResolveQuiet = 0;           /* > 0: ItBagResolveEntry counts its noParent but does not say it (the caller says it, rate-limited) */
+/* inventory-049 seventh pass: A PACK'S WINDOW as a side (rcgive::PackSideOf). inv: the window's own inventory, whose owner is the pack
+   item. The pack's location is read exactly as ItAddresseeFrom's pack arm reads it (POD, guarded), and its parent is found by the bag
+   road's own pointer compare (ItBagResolveEntry - no second walk). 1 = `e` is the parent character's side with the pack's path
+   (kind kKindChar, ch the wearer, bagPath has 1) - the same form a pack move's ring entry takes at the drain, so the row's sides compare
+   with the drain's (ItRcSameSide) and resolve through the path (ItHalfResolve). 0 = not a side; *why names the case. MAIN THREAD for
+   the walk: off it the answer is kPkOffMain and nothing is walked. */
+int ItRcPackSide(void* inv, ItEntry* e, int* why)
+{
+    const int onMain = (ItOnMainThread() != 0) ? 1 : 0;
+    void* pack = 0;
+    int inInv = 0, bx = -1, by = -1, resolved = 0, nested = 0, isBox = 0;
+    char bs[kSecCap];
+    bs[0] = 0;
+    const int locRead = (onMain != 0 && ItPtrPod(inv, kInvOwner, &pack) != 0 && ItPlaus(pack) && ItIntPod(pack, kItemInInv, &inInv) != 0
+                         && (inInv & 0xFF) != 0 && ItStrPodWhy((const char*)pack + kItemSection, bs, kSecCap) == 1 && bs[0] != 0
+                         && ItIntPod(pack, kItemX, &bx) != 0 && ItIntPod(pack, kItemY, &by) != 0 && bx >= 0 && by >= 0) ? 1 : 0;
+    ItClear(e);
+    if (locRead != 0)
+    {
+        e->kind = kKindBag; e->bag = pack; e->ch = 0;
+        e->bagPath.has = 1;
+        std::memcpy(e->bagPath.section, bs, kSecCap);
+        e->bagPath.section[kSecCap - 1] = 0;
+        e->bagPath.x = bx; e->bagPath.y = by;
+        ++g_bagResolveQuiet;
+        resolved = ItBagResolveEntry(e);
+        --g_bagResolveQuiet;
+        nested = (resolved == 0 && e->bagPath.has == 2) ? 1 : 0;
+        isBox = (resolved != 0 && e->kind == kKindBox) ? 1 : 0;
+    }
+    *why = rcgive::PackSideOf(onMain, locRead, resolved, nested, isBox);
+    if (*why != rcgive::kPkChar || e->kind != kKindChar || !ItPlaus(e->ch)) { if (*why == rcgive::kPkChar) *why = rcgive::kPkNoParent; ItClear(e); return 0; }
+    return 1;
+}
+/* A window's inventory as the item hooks address it: a character, or a box - or (seventh pass) a pack, as the character that holds
+   it (ItRcPackSide). 0 = none of these (a shop's stand-in, a pack with no character to name, unread). packWhy: rcgive::kPkNotPack
+   for a window that is not a pack's, else the pack's case (rcgive::PackSideOf). A caller that passes no packWhy asks for a character
+   or a box only: a pack's window is 0 for it and nothing is walked (BoxPutRefusedGui). */
+int ItRcSide(void* gui, ItEntry* e, void** invOut, int* packWhy = 0)
 {
     *invOut = 0;
+    if (packWhy != 0) *packWhy = rcgive::kPkNotPack;
     void* inv = 0;
     if (!ItPlaus(gui) || ItGuiInventoryCall(gui, &inv) == 0 || !ItPlaus(inv)) return 0;
     int why = kOwnUnknown;
     ItOwnerOf(inv, &why);
+    if (why == kOwnBackpack && packWhy != 0)
+    {
+        int pw = rcgive::kPkNotPack;
+        const int ok = ItRcPackSide(inv, e, &pw);
+        if (packWhy != 0) *packWhy = pw;
+        if (ok == 0) return 0;
+        *invOut = inv;   /* the pack's own inventory: the clicked section is looked up on it (ItRcGiveBegin) */
+        return 1;
+    }
     if (why != kOwnChar && why != kOwnBuilding) return 0;
     ItClear(e);
     if (ItAddressee(inv, e) == 0 || (e->kind != kKindChar && e->kind != kKindBox)) return 0;
@@ -4731,11 +4855,14 @@ void ItRcGiveBegin(ItRcGiveArm* a, void* gui, const void* sectionStr, void* send
 {
     a->armed = 0; a->refuseOffMain = 0;
     a->heldBox = 0; a->heldKey[0] = 0; a->shape = rcgive::kQsNotThisRoad; a->srcRead = 0; a->dstRead = 0;
+    a->srcPack = rcgive::kPkNotPack; a->dstPack = rcgive::kPkNotPack;
     if (g_base == 0 || ItApplying() || !ItPlaus(sectionStr)) return;
     void* sinv = 0;
     void* dinv = 0;
-    a->srcRead = ItRcSide(gui, &a->src, &sinv);
-    a->dstRead = ItRcSide(sendingTo, &a->dst, &dinv);
+    a->srcRead = ItRcSide(gui, &a->src, &sinv, &a->srcPack);   /* seventh pass: a pack's window is its character's side, with the path */
+    a->dstRead = ItRcSide(sendingTo, &a->dst, &dinv, &a->dstPack);
+    if (a->srcPack == rcgive::kPkChar) ++g_qx[kQxPackSide];
+    if (a->dstPack == rcgive::kPkChar) ++g_qx[kQxPackSide];
     if (ItOnMainThread() != 0)
     {   /* inventory-049: a box another game writes, in either window - its clicks are recorded or refused (rcgive::ClickGate) */
         const ItEntry* hb = (a->srcRead != 0 && ItRcBoxHeldNow(a->src) != 0) ? &a->src
@@ -4825,6 +4952,12 @@ int ItRcRowOpenFor(const ItRcGiveArm* a)
     }
     return 0;
 }
+/* seventh pass: " (in the pack at <section> x,y on it)" for a side that is a pack's window, else "" */
+std::string ItRcPackWords(const ItEntry& side)
+{
+    if (side.kind != kKindChar || side.bagPath.has == 0) return std::string();
+    return " (in the pack at " + std::string(side.bagPath.section) + " " + N((long long)side.bagPath.x) + "," + N((long long)side.bagPath.y) + " on it)";
+}
 void ItRcGiveEnd(const ItRcGiveArm* a, int result)
 {
     if (a->armed == 0) return;
@@ -4844,10 +4977,12 @@ void ItRcGiveEnd(const ItRcGiveArm* a, int result)
     if (merge != 0) { r.units += units; r.hi = hi; r.gone = (still != 0) ? 0 : 1; ++r.calls; return; }   /* the next unit of the same shift-click */
     if (a->heldBox != 0 && ItQxSay() != 0)
         DebugLog("[ITEMS] quick transfer recorded: a " + std::string(a->give != 0 ? "give" : "take") + " of '" + std::string(a->fe.baseSid) + "' "
-                 + std::string(a->give != 0 ? "from uid " + N((long long)a->ourUid) + " into" : "out of") + " box '" + std::string(a->heldKey)
-                 + "' (another game writes it), source cell " + std::string(a->section) + " " + N((long long)a->x) + "," + N((long long)a->y)
+                 + std::string(a->give != 0 ? "from uid " + N((long long)a->ourUid) + ItRcPackWords(a->src) + " into"
+                                            : "out of") + " box '" + std::string(a->heldKey)
+                 + "' (another game writes it)" + std::string(a->give != 0 ? "" : " into uid " + N((long long)a->ourUid) + ItRcPackWords(a->dst))
+                 + ", source cell " + std::string(a->section) + " " + N((long long)a->x) + "," + N((long long)a->y)
                  + " - the drain asks its writer as for a drag (a Shift+Right-Click's further units join this row) (itemQuick recorded="
-                 + N(g_qx[kQxRecorded]) + ")");
+                 + N(g_qx[kQxRecorded]) + " pack[side]=" + N(g_qx[kQxPackSide]) + ")");
     r.heldBox = a->heldBox;
     r.net = 0; r.part = 0; r.give = a->give; r.ourCh = a->ourCh; r.ourUid = a->ourUid; r.item = a->item; r.x = a->x; r.y = a->y;
     std::memcpy(r.section, a->section, kSecCap);
@@ -4855,6 +4990,7 @@ void ItRcGiveEnd(const ItRcGiveArm* a, int result)
     std::memcpy(&r.fe, &a->fe, sizeof(ItEntry));
     std::memcpy(&r.src, &a->src, sizeof(ItEntry));
     std::memcpy(&r.dst, &a->dst, sizeof(ItEntry));
+    r.qxOpen = (a->heldBox != 0) ? ItQxOpenNew(a->heldKey, a->give, a->fe.baseSid) : 0;   /* seventh pass: the box holds its live apply from here */
     r.used = 1;
     ++g_rcGiveN[kRcRows];
 }
@@ -4930,9 +5066,17 @@ int* detour_rclickTrade(void* gui, int* ret, const void* sectionStr, int x, int 
                              : (gate == rcgive::kQgUnreadSide) ? kQxRefUnreadSide
                              : (gate == rcgive::kQgRowFull) ? kQxRefFull : kQxRefOffMain;
                 ++g_qx[qi];
+                /* seventh pass: a pack window that named no character says which case it was */
+                const int packRefused = ((rg.srcPack != rcgive::kPkNotPack && rg.srcPack != rcgive::kPkChar)
+                                         || (rg.dstPack != rcgive::kPkNotPack && rg.dstPack != rcgive::kPkChar)) ? 1 : 0;
+                if (packRefused != 0) ++g_qx[kQxPackRefused];
+                const std::string packWords = (packRefused == 0) ? std::string()
+                    : " [pack: src=" + std::string(rg.srcPack == rcgive::kPkNotPack ? "-" : rcgive::PackSideName(rg.srcPack))
+                      + " dst=" + std::string(rg.dstPack == rcgive::kPkNotPack ? "-" : rcgive::PackSideName(rg.dstPack))
+                      + " (itemQuick pack[side,refused]=" + N(g_qx[kQxPackSide]) + "," + N(g_qx[kQxPackRefused]) + ")]";
                 if (ItQxErrSay(qi) != 0)
                     ErrorLog("[ITEMS] quick transfer REFUSED on box '" + std::string(rg.heldKey) + "' (another game writes it): "
-                             + rcgive::ClickGateName(gate) + " [windows read src=" + N((long long)rg.srcRead) + " dst=" + N((long long)rg.dstRead)
+                             + rcgive::ClickGateName(gate) + packWords + " [windows read src=" + N((long long)rg.srcRead) + " dst=" + N((long long)rg.dstRead)
                              + " shape=" + N((long long)rg.shape) + " armed=" + N((long long)rg.armed) + " rowFree=" + N((long long)rowFree)
                              + "] - the engine moved nothing: a change it cannot ask the box's writer for is never made here"
                                " (itemQuick refused[notThisRoad,unread,full,offMain,unreadSide]=" + N(g_qx[kQxRefNotThisRoad]) + "," + N(g_qx[kQxRefUnread])
@@ -4947,7 +5091,8 @@ int* detour_rclickTrade(void* gui, int* ret, const void* sectionStr, int x, int 
                     g_qxUnknownLineSaid = 1; g_qxUnknownLineAt = now;
                     ErrorLog("[ITEMS] quick transfer refused, box unknown: windows unreadable (srcRead=" + N((long long)rg.srcRead) + " dstRead="
                              + N((long long)rg.dstRead) + " shape=" + N((long long)rg.shape) + " armed=" + N((long long)rg.armed) + " gate='"
-                             + rcgive::ClickGateName(gate) + "') - the engine moved nothing (itemQuick unknownBox=" + N(g_qx[kQxUnknownBox])
+                             + rcgive::ClickGateName(gate) + "' srcPack='" + std::string(rcgive::PackSideName(rg.srcPack)) + "' dstPack='"
+                             + std::string(rcgive::PackSideName(rg.dstPack)) + "') - the engine moved nothing (itemQuick unknownBox=" + N(g_qx[kQxUnknownBox])
                              + "; at most one such line a minute)");
                 }
             }
@@ -20757,6 +20902,7 @@ int ItBagResolveEntry(ItEntry* e)
             return 0;
         }
         ++g_bagNoParent;
+        if (g_bagResolveQuiet == 0)   /* inventory-049 seventh pass: a click's pack window says its own case (ItRcPackSide's caller) */
         ErrorLog("[ITEMS] bag noParent: a move inside a pack (op " + N((long long)e->op) + " " + std::string(e->section) + " "
                  + N((long long)e->x) + "," + N((long long)e->y) + " item '" + std::string(e->baseSid) + "', the pack rang at "
                  + std::string(e->bagPath.section) + " " + N((long long)e->bagPath.x) + "," + N((long long)e->bagPath.y)
@@ -30820,7 +30966,12 @@ void ItRcDropRow(const ItRcGiveRow& r)
 void ItRcGiveRowsDrop()
 {
     for (int i = 0; i < kRcRowCap; ++i)
-        if (g_rcRow[i].used != 0) { g_rcRow[i].used = 0; ItRcDropRow(g_rcRow[i]); g_rcRow[i].heldBox = 0; }
+        if (g_rcRow[i].used != 0)
+        {
+            g_rcRow[i].used = 0; ItRcDropRow(g_rcRow[i]); g_rcRow[i].heldBox = 0;
+            ItQxOpenEnd(g_rcRow[i].qxOpen, "the row was dropped with no change in the ring (no request)");   /* seventh pass */
+            g_rcRow[i].qxOpen = 0;
+        }
 }
 /* Piece p as an ADD half, read live: the destination template with the piece's object, cell, count now and record. 1 = read. */
 int ItRcPieceEntry(const ItRcGiveJob& jb, int p, ItEntry* d, ::InventorySection** secOut, ::Inventory** invOut)
@@ -30933,8 +31084,13 @@ int ItRcGiveJobBuild(int j, const ItRcGiveRow& r, const int* idx, int n, int* co
         if (role != rcgive::kJobDest) continue;   /* another item, another container, or another road's: left as it was */
         ++entries;
         if (firstK < 0) firstK = k;
+        /* seventh pass: a change inside the very pack the row's own destination window shows is the click's (a take into a worn pack);
+           any other change inside a pack stays uncounted (the back road), as before */
+        const int samePack = (e.bagPath.has == 1 && r.dst.bagPath.has == 1 && e.bagPath.x == r.dst.bagPath.x && e.bagPath.y == r.dst.bagPath.y
+                              && std::strncmp(e.bagPath.section, r.dst.bagPath.section, kSecCap) == 0) ? 1 : 0;
+        const int inPack = (rcgive::PackPieceCounts(e.bagPath.has, r.dst.bagPath.has, samePack) != 0) ? 0 : 1;
         if (jb.entN >= kRcEntCap
-            || rcgive::AddEntry(pc, &pieces, kRcPieceCap, ob, e.op, e.quantity, e.qtyBefore, e.bagPath.has) == 0) { ++uncounted; continue; }
+            || rcgive::AddEntry(pc, &pieces, kRcPieceCap, ob, e.op, e.quantity, e.qtyBefore, inPack) == 0) { ++uncounted; continue; }
         for (int p = 0; p < pieces; ++p) if (pc[p].obj == ob) pi = p;
         if (jb.entN == 0) std::memcpy(&jb.dstTpl, &e, sizeof(ItEntry));   /* the destination as the hooks address it */
         ItRcPiece& rp = jb.pc[pi];
@@ -31086,6 +31242,65 @@ void ItRcQuickNotJob(const ItRcGiveRow& r, int why, int dstSeen)
         ErrorLog(head + (dstSeen != 0 ? std::string(" - its box change(s) take their old road (a lone change: the box is re-read from its writer)")
                                       : std::string(" - nothing to put back on our side")) + " (itemQuick rowsNotJob=" + N(g_qx[kQxNotJob]) + ")");
 }
+/* inventory-049 seventh pass: the g_pend rows the request road opened on the entry's box since `id0` (ids are handed out in order,
+   wrap-safe) are the entry's requests. MAIN THREAD. */
+void ItQxNoteSends(int h, unsigned int id0)
+{
+    if (h <= 0 || h > kQoCap || g_qxOpen[h - 1].state == rcgive::kQoFree) return;
+    const unsigned int span = g_reqNextId - id0;
+    if (span == 0u || span > 64u) return;
+    for (int p = 0; p < kPendCap; ++p)
+    {
+        const ItPending& q = g_pend[p];
+        if (q.used == 0 || q.ghostIsBox == 0 || (unsigned int)(q.id - id0) >= span) continue;
+        if (std::strncmp(q.ghostBoxKey, g_qxOpen[h - 1].key, kBoxKeyCap) != 0) continue;
+        ItQxOpenSent(h, q.id);
+    }
+}
+/* 1 = one of this game's quick transfers is in flight on `key` (rcgive::QuickRowHolds); entries whose hold has ended are ended here,
+   with the reason (answered, or capped by the clock). stateOut: the strongest state seen (kQoSent over kQoRecorded). MAIN THREAD. */
+int ItQxOpenOn(const std::string& key, int* stateOut)
+{
+    if (stateOut != 0) *stateOut = rcgive::kQoFree;
+    if (key.empty()) return 0;
+    const DWORD now = ::GetTickCount();
+    int holds = 0;
+    for (int i = 0; i < kQoCap; ++i)
+    {
+        ItQxOpen& o = g_qxOpen[i];
+        if (o.state == rcgive::kQoFree || std::strncmp(o.key, key.c_str(), kBoxKeyCap) != 0) continue;
+        int pendOpen = 0;
+        for (int k = 0; k < o.idN && pendOpen == 0; ++k)
+            for (int p = 0; p < kPendCap; ++p)
+                if (g_pend[p].used != 0 && g_pend[p].id == o.ids[k]) { pendOpen = 1; break; }
+        const unsigned int age = (unsigned int)(now - o.at);
+        const int end = rcgive::QuickRowEnd(o.state, pendOpen, age);
+        if (end == rcgive::kQoHolds)
+        {
+            holds = 1;
+            if (stateOut != 0 && o.state > *stateOut) *stateOut = o.state;
+            continue;
+        }
+        if (end == rcgive::kQoAnswered)
+        {
+            ++g_qx[kQxRowAnswered];
+            ItQxOpenEnd(i + 1, ("its request(s) are no longer open (answered, or lapsed by the request table) after " + N((long long)age)
+                               + " ms - the writer's next record goes in (after-request"
+                               " wait: a record not above the ones kept while it was open still waits) (itemQuick hold[answered]="
+                               + N(g_qx[kQxRowAnswered]) + ")").c_str());
+        }
+        else
+        {
+            ++g_qx[kQxRowCapped];
+            if (ItQxErrSay(kQxRowCapped) != 0)
+                ErrorLog(ItQxOpenHead(o) + ": the hold on the box's live apply ENDED BY THE CLOCK after " + N((long long)age) + " ms ("
+                         + std::string(o.state == rcgive::kQoRecorded ? "recorded, never drained" : "sent, never answered") + ") - the writer's"
+                           " record goes in (itemQuick hold[capped]=" + N(g_qx[kQxRowCapped]) + ")");
+            o.state = rcgive::kQoFree;
+        }
+    }
+    return holds;
+}
 void ItRcGiveDrainPass(const int* idx, int n, int* consumed, int* first)
 {
     for (int k = 0; k < n; ++k) first[k] = -1;
@@ -31110,8 +31325,10 @@ void ItRcGiveDrainPass(const int* idx, int n, int* consumed, int* first)
         {
             if (r.heldBox != 0) ItRcQuickNotJob(r, why, dstSeen);   /* inventory-049: before the drop publishes the source's count */
             ItRcDropRow(r);
+            ItQxOpenEnd(r.qxOpen, "the row is not a request (not a job)");   /* seventh pass: nothing will be asked */
         }
         r.heldBox = 0;   /* sixth pass: released - no stale verdict on a free row */
+        r.qxOpen = 0;    /* seventh pass: a built row's entry rides its job (g_rcJob[j].row.qxOpen) */
     }
 }
 /* ================ T-1079 fold 3: THE NET - A MOVE NO OTHER ROAD PAIRED, PAIRED BY ITEM RECORD, UNIT COUNT AND THE ENGINE'S OBJECT TIES ================
@@ -31817,6 +32034,8 @@ void ItRcGiveRun(int j, int* consumed, int curK)
 {
     if (j < 0 || j >= kRcRowCap + kRcNetCap) return;
     ItRcGiveJob& jb = g_rcJob[j];
+    /* seventh pass: the row's in-flight entry - each request this job opens on the box is noted on it; one that opened none ends here */
+    struct QxSettle { int h; ~QxSettle() { ItQxOpenSettle(h); } } qxSettle = { jb.row.qxOpen };
     ItRcSayFor(jb.row);   /* a net row past the session's line cap runs silent (counted) */
     const int road = jb.road;
     jb.road = rcgive::kNone;
@@ -31868,7 +32087,9 @@ void ItRcGiveRun(int j, int* consumed, int curK)
             s_d.item = remade;   /* the object that stands for the taken units, as a whole-stack take's moved object does */
             ++g_rcGiveN[kRcPiece];
             g_ctStAlso = r.item;   /* T-1260: the right-clicked item is the engine's source; tsrc names the units made again */
+            const unsigned int qxId0 = g_reqNextId;
             ItCrossTransfer(0, tsrc, jb.srcUid, s_d, jb.dstUid, jb.verdict, 0, 0, 0, 0, 1);
+            ItQxNoteSends(jb.row.qxOpen, qxId0);
             g_ctStAlso = 0;
             if (g_ctUndone == 0)
             {   /* the request road stopped before its own step: the split above stands as the undo, nothing was asked */
@@ -31902,8 +32123,10 @@ void ItRcGiveRun(int j, int* consumed, int curK)
         ++g_rcGiveN[kRcPiece];
         const long long lost0 = g_splitUnitLost;
         g_ctStAlso = r.item;   /* T-1260: the right-clicked item is the engine's source (a piece's object may stand for it) */
+        const unsigned int qxId0 = g_reqNextId;
         ItCrossTransfer((r.give != 0) ? 1 : 0, src, jb.srcUid, s_d, jb.dstUid, jb.verdict, 0, 0, 0, (pr == rcgive::kPrMergedGive) ? 1 : 0,
                         0, 1);   /* T-1266 fold 1 (M5): callerEnds - a piece not undone is moved back below (ItRcMoveBack), never removed under it */
+        ItQxNoteSends(jb.row.qxOpen, qxId0);   /* seventh pass */
         g_ctStAlso = 0;
         if (g_ctUndone == 0)
         {
@@ -33140,6 +33363,7 @@ void ItemsWorldTeardown()
         g_pend[p].used = 0; g_pend[p].showKind = 0; g_pend[p].showObj = 0;
         g_showAwait[p].used = 0;   /* t338-f2-teardown: a wait names that world's stack */
     }
+    ItQxOpenClearAll();   /* inventory-049 seventh pass: a quick transfer in flight names that world's box */
     {   /* T-164 211 fold-1 (F2): a parked give-back names that world's object - forgotten (that teardown's), counted, said */
         int parked = 0;
         for (int bb = 0; bb < kBoxBackCap; ++bb)
@@ -42683,6 +42907,9 @@ std::string ItemsDetail()
          + N(g_qx[kQxRefOffMain]) + "," + N(g_qx[kQxNotJob]) + "," + N(g_qx[kQxPutBack]) + "," + N(g_qx[kQxLost]) + "," + N(g_qx[kQxEscaped])
          + "," + N(g_qx[kQxTakeRides]) + "," + N(g_qx[kQxTakeReask]) + "," + N(g_qx[kQxTakeStands])
          + "," + N(g_qx[kQxPassNotThisRoad]) + "," + N(g_qx[kQxPassRowOpen]) + "," + N(g_qx[kQxRefUnreadSide]) + "," + N(g_qx[kQxUnknownBox])
+         + " itemQuick7[packSide,packRefused,holdHeld,holdAnswered,holdCapped,holdFull]="   /* inventory-049 seventh pass */
+         + N(g_qx[kQxPackSide]) + "," + N(g_qx[kQxPackRefused]) + "," + N(g_qx[kQxRowHeld]) + "," + N(g_qx[kQxRowAnswered]) + ","
+         + N(g_qx[kQxRowCapped]) + "," + N(g_qxOpenFull)
          + " itemOwner2[unresolvedDeferred,notebookRefused,single,recordSlot,unknown,handbackAsked,handbackDeferred,handbackAnswered,handbackEndedNoAnswer,handbackServed]="
          + N(g_ownUnresolvedDeferred) + "," + N(g_ownNotebookRefused) + "," + N(g_ownSingle) + "," + N(g_ownRecordSlot) + ","
          + N(g_ownUnknown) + "," + N(g_handbackAsked) + "," + N(g_handbackDeferred) + "," + N(g_handbackAnswered) + ","
@@ -45070,6 +45297,9 @@ int ItBoxHasPendingMoves(void* b, const char* key)
     for (int p = 0; p < kPendCap; ++p)
         if (g_pend[p].used != 0 && g_pend[p].ghostIsBox != 0 && std::strncmp(g_pend[p].ghostBoxKey, key, kBoxKeyCap) == 0) return 1;
     if (HdBoxPending(key) != 0) return 1;   /* P105 build 2: a HOLD / LAND of ours on this box is unanswered */
+    /* inventory-049 seventh pass: a quick transfer of ours on the box, from its click (a take's box side rang nothing the ring shows)
+       until its answer - an answer read now would undo it on screen exactly as a record would */
+    if (key != 0 && ItOnMainThread() != 0 && ItQxOpenOn(std::string(key, strnlen(key, kBoxKeyCap)), 0) != 0) return 1;
     return 0;
 }
 /* loot2b (docs/design-loot2.md 2A item 1, 4A row "L2b' lift"; T361) - THE RESEARCH LIFT, ASK ON OPEN (02-project-rules
@@ -63426,9 +63656,12 @@ int BoxIsPlayerBoxAt(void* b, const std::string& key)
                                      local);
 }
 int BoxMoveIsPlayerBox(const std::string& key) { return BoxIsPlayerBoxAt(0, key); }
-/* 1 = this game's own take or put on the box waits for the writer's answer (a held request, or a HOLD / LAND) */
+/* 1 = this game's own take or put on the box waits for the writer's answer (a held request, or a HOLD / LAND) - or (inventory-049
+   seventh pass) one of this game's quick transfers on it is in flight, from its click to its answer (ItQxOpenOn; asked first, so an
+   entry whose hold ended is ended and said at once) */
 int ItBoxOwnRequestOpen(const std::string& key)
 {
+    if (ItQxOpenOn(key, 0) != 0) return 1;
     for (int p = 0; p < kPendCap; ++p)
         if (g_pend[p].used != 0 && g_pend[p].ghostIsBox != 0 && std::strncmp(g_pend[p].ghostBoxKey, key.c_str(), kBoxKeyCap) == 0) return 1;
     return (HdBoxPending(key.c_str()) != 0) ? 1 : 0;
@@ -66935,10 +67168,16 @@ int BoxLiveApplyOne(const std::string& id, const coopbrec::BoxHeader& kh, const 
     {
         w.applyState = coopbrec::kBasWait; ++g_blvHeld;
         if (c >= 0 && c <= coopbrec::kBlvMax) ++g_blvHeldWhy[c];
+        int qxState = rcgive::kQoFree;   /* seventh pass: is it one of our quick transfers that holds it? */
+        if (c == coopbrec::kBlvHoldRequest && ItQxOpenOn(key, &qxState) != 0) ++g_qx[kQxRowHeld];
         if (w.liveWhy != c)
         {
             w.liveWhy = c;
             BoxLiveSay("live apply key=" + key + " gen=" + N((long long)kh.generation) + " items=" + N((long long)items.size()) + " held=" + coopbrec::BoxLiveWhy(c)
+                       + (qxState == rcgive::kQoFree ? std::string()
+                                                     : std::string(" by our quick transfer (") + (qxState == rcgive::kQoSent ? "sent, waiting for its answer"
+                                                                                                                             : "recorded, not sent yet")
+                                                       + "; itemQuick hold[held]=" + N(g_qx[kQxRowHeld]) + ")")
                        + " (this game's box is gen=" + N((long long)(w.haveMine != 0 ? w.mineGen : 0u)) + "; boxLiveHeld=" + N(g_blvHeld) + ")");
         }
         return 0;

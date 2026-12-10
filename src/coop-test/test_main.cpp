@@ -53833,6 +53833,7 @@ const TestRow kTests[] =
     { "inv048_arrange_send",                                          t_inv048_arrange_send },
     { "inv049_quick_transfer",                                        t_inv049_quick_transfer },
     { "inv049_stuck_ask",                                             t_inv049_stuck_ask },
+    { "inv049_pack_and_hold",                                         t_inv049_pack_and_hold },
     { "inv2b_direct_writes",                                          t_inv2b_direct_writes },
     { "t608_npc_buy_gate",                                            t_t608_npc_buy_gate },
     { "t608_npc_buy_road",                                            t_t608_npc_buy_road },

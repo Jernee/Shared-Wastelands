@@ -639,7 +639,8 @@ inline const char* ClickGateName(int g)
          : g == kQgNotThisRoad ? "neither or both windows are this game's own characters (a box another game writes and a character this"
                                  " game does not run: nothing of it is this game's to move)"
          : g == kQgUnread ? "the clicked item could not be read (its section, cell, count or record)"
-         : g == kQgUnreadSide ? "the other window could not be read (no inventory, or neither a character nor a box - e.g. a backpack):"
+         : g == kQgUnreadSide ? "the other window could not be read (no inventory, neither a character nor a box, or a pack no character"
+                                " of this game's can be named for - the pack's case is on this line):"
                                 " whether the click is this game's is unknown" : "?";
 }
 /* inventory-049 fifth pass: WHAT THE DETOUR DOES WITH A GATE THAT SAID NO. A refusal sets the engine's refusal result, and the engine
@@ -671,6 +672,68 @@ inline int ClickAct(int gate, int heldBox, int shape, int armed, int rowOpen)
 inline const char* ClickActName(int a)
 {
     return a == kQaGo ? "go" : a == kQaRefuse ? "refuse" : a == kQaPassNotThisRoad ? "pass: notThisRoad" : a == kQaPassRowOpen ? "pass: row already open" : "?";
+}
+/* inventory-049 seventh pass: A PACK'S WINDOW IS A WINDOW THIS GAME CAN OWN. A pack's own inventory is owned by the pack item
+   (ItOwnerOf kOwnBackpack), not a character, so the sixth pass read it as unknown and refused every click between a worn pack and his
+   box. The pack is not unknown: its location (the pack item's own section and cell, read as the bag road reads it) and its parent,
+   found by the bag road's own pointer compare (ItBagResolveEntry), name the character that wears it. That character is the window's
+   side, with the pack's path (bagPath) - the very form a pack move takes at the drain, so the row's sides compare with the ring's.
+     onMain:      the window is read on the main thread (the parent walk is main-thread only);
+     locRead:     the pack item reads as in an inventory, with a section and a cell (else it is on the ground, or a pack filled on a
+                  copy before it is placed - no parent to name);
+     resolved:    the bag road found the pack at that cell (or by a scan) on a loaded character or a live box;
+     nested:      not found at the top level, but inside another pack (two or more levels down - the item road has no form for it);
+     parentIsBox: the parent found is a box, not a character.
+   kPkChar is a side (the parent character, with the path); every other answer is a window not read, named on the refusal line. */
+const int kPkChar = 0, kPkUnparented = 1, kPkInPack = 2, kPkInBox = 3, kPkNoParent = 4, kPkOffMain = 5, kPkNotPack = 6;
+inline int PackSideOf(int onMain, int locRead, int resolved, int nested, int parentIsBox)
+{
+    if (onMain == 0) return kPkOffMain;
+    if (locRead == 0) return kPkUnparented;
+    if (resolved == 0) return (nested != 0) ? kPkInPack : kPkNoParent;
+    return (parentIsBox != 0) ? kPkInBox : kPkChar;
+}
+inline const char* PackSideName(int v)
+{
+    return v == kPkChar ? "a pack worn by (or carried on) a character - that character's side"
+         : v == kPkUnparented ? "a pack in no inventory (on the ground, or filled on a copy before it was placed)"
+         : v == kPkInPack ? "a pack inside another pack (two or more levels down - no request form)"
+         : v == kPkInBox ? "a pack inside a box (not a character's)"
+         : v == kPkNoParent ? "a pack no loaded character or live box holds (it moved again, or this game cannot name its holder)"
+         : v == kPkOffMain ? "a pack's window read off the main thread" : v == kPkNotPack ? "not a pack" : "?";
+}
+/* A destination change INSIDE A PACK counts toward a row's pieces only when it is inside the very pack the row's own window shows:
+   entryHas / sideHas: the change's and the row's side's bagPath.has (0 none, 1 one level - the road's form, 2 deeper); samePath: the
+   two paths name the same section and cell on the same parent. Everything else inside a pack stays uncounted (the back road), as
+   before. 1 = count it. */
+inline int PackPieceCounts(int entryHas, int sideHas, int samePath)
+{
+    if (entryHas == 0) return 1;
+    return (entryHas == 1 && sideHas == 1 && samePath != 0) ? 1 : 0;
+}
+
+/* inventory-049 seventh pass: A BOX MUST NOT FLICKER WHILE OUR OWN QUICK TRANSFER IS IN FLIGHT. A click recorded on a box another game
+   writes (a row) is this game's change to that box from the moment the engine made it here until the writer's answer: first the row
+   (recorded, not drained yet - a take's box side rings nothing, so the drain's ring cannot see it), then its requests (sent, waiting
+   for their answers). While it is open the box's live apply holds (coopbrec::kBlvHoldRequest) - a record taken in now would undo our
+   change on screen and the answer would redo it. state: kQoRecorded / kQoSent; pendOpen: a request the row sent still waits for its
+   answer; ageMs: since the row was opened. A recorded row normally lives one drain - it is capped at kQoRecordedCapMs; a sent row ends
+   with its last answer and is capped at kQoSentCapMs (the request table lapses a request at 10 s). 1 = the row holds the box. */
+const int kQoFree = 0, kQoRecorded = 1, kQoSent = 2;
+const unsigned int kQoRecordedCapMs = 3000u, kQoSentCapMs = 15000u;
+inline int QuickRowHolds(int state, int pendOpen, unsigned int ageMs)
+{
+    if (state == kQoRecorded) return (ageMs < kQoRecordedCapMs) ? 1 : 0;
+    if (state == kQoSent) return (pendOpen != 0 && ageMs < kQoSentCapMs) ? 1 : 0;
+    return 0;
+}
+/* why a row that held stopped holding: 0 still holds, 1 answered (no request left open), 2 capped by the clock, 3 free */
+const int kQoHolds = 0, kQoAnswered = 1, kQoCapped = 2, kQoGone = 3;
+inline int QuickRowEnd(int state, int pendOpen, unsigned int ageMs)
+{
+    if (state != kQoRecorded && state != kQoSent) return kQoGone;
+    if (QuickRowHolds(state, pendOpen, ageMs) != 0) return kQoHolds;
+    return (state == kQoSent && pendOpen == 0) ? kQoAnswered : kQoCapped;
 }
 
 /* A RECORDED CLICK THAT DID NOT BECOME A JOB at the drain, on a box another game writes (heldBox). give: a GIVE; dstSeen: any change
