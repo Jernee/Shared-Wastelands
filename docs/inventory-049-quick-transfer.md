@@ -105,8 +105,8 @@ writer's record (`ItDropReask` → P109 re-read), but the character half is not 
 |---|---|---|
 | drag, character ↔ box (pickup, drop) | request-able and wired | the drain's pointer pairing (`s_pair`) → `ItCrossTransfer`; the held drop `g_heldPend` / `HdMergedAt` (a drop merged onto a stack) |
 | drag inside the box (another cell) | request-able and wired | P105 HOLD + LAND: `HdSendHold` / `HdSendLand`, `HdOneTickOk`; in a batch `ItArrangeDefer` / `ItArrangeSendFlush` |
-| **shift-add / right-click give** into the box | **request-able and wired (this branch)** | `detour_rclickTrade` + `rcgive::ClickGate` (unrecordable → refused, never made) → `ItRcGiveEnd` row → `ItRcGiveRun` → `ItCrossTransfer`; not a job → `ItRcQuickNotJob` (put back onto our stack) |
-| **shift-take / right-click take** out of the box | **request-able and wired (fourth pass)**: the box's removal rides the take's own request; a take that is not a request is undone; one residual (source cap), below | same gate and row → `ItCrossTransfer` take (the T-164 take request, `T-1260 take … from uid 0`), `ItRcMergedTakeUndo` for a take merged onto our stack. The box's removal at the owner lone arm → `ItBoxTakeFor` + `rcgive::TakeRemovalRides`: it rides that take (open in `g_pend`, or yes and awaiting the writer's change in `g_showAwait`). It is not booked `boxOwnerUnpaired`, not put in the Arrange batch, and the box is re-read after the answer. A row on that box whose first change is another row's turn runs at its next free change (`ItRcGiveJobBuild`). A take row that is still not a job → `rcgive::DroppedTakeBack`: no change on our character → this copy of the box is re-read from its writer (`kDbReask`); its units on our character → ERROR `kDbStands` |
+| **shift-add / right-click give** into the box | **recorded and carried; follow-up calls pass through; unrecordable first attempt refused** (fifth pass) | `detour_rclickTrade` + `rcgive::ClickGate` + `rcgive::ClickAct` (a follow-up call for an open row, `ItRcRowOpenFor`, or not this road → passes untouched; an unrecordable first attempt → refused, never made) → `ItRcGiveEnd` row → `ItRcGiveRun` → `ItCrossTransfer`; not a job → `ItRcQuickNotJob` (put back onto our stack) |
+| **shift-take / right-click take** out of the box | **recorded and carried; follow-up calls pass through; unrecordable first attempt refused** (fifth pass; the gate as for a give). Fourth pass: the box's removal rides the take's own request; a take that is not a request is undone; one residual (source cap), below | same gate and row → `ItCrossTransfer` take (the T-164 take request, `T-1260 take … from uid 0`), `ItRcMergedTakeUndo` for a take merged onto our stack. The box's removal at the owner lone arm → `ItBoxTakeFor` + `rcgive::TakeRemovalRides`: it rides that take (open in `g_pend`, or yes and awaiting the writer's change in `g_showAwait`). It is not booked `boxOwnerUnpaired`, not put in the Arrange batch, and the box is re-read after the answer. A row on that box whose first change is another row's turn runs at its next free change (`ItRcGiveJobBuild`). A take row that is still not a job → `rcgive::DroppedTakeBack`: no change on our character → this copy of the box is re-read from its writer (`kDbReask`); its units on our character → ERROR `kDbStands` |
 | split inside the box (units to another cell) | request-able and wired | the one-tick split pass (op 3 + clone op 0) → HOLD (units) + LAND, `HdOneTickOk` |
 | split dragged out (part of a stack onto the cursor) | request-able and wired | `HdSplitPickup` → HOLD for the units; its drop → LAND or `ItCrossTransfer` |
 | stack merge inside the box | request-able and wired | Arrange batch: `coopinv::ArrangeSends` merged LAND (`ItArrangeSendFlush`); a dragged merge: `HdMergedAt` |
@@ -151,6 +151,38 @@ writer's record (`ItDropReask` → P109 re-read), but the character half is not 
 | BLOCKER 3, the take side | **Both roads, per case.** A take that has a request (the T-164 take, unanswered or yes-awaiting): **the box's removal rides that request** (`TakeRemovalRides`). A take that has no request: the click is refused at the gate if it cannot be recorded. If it was recorded but is not a job, **it is undone locally**: the box copy is re-read from its writer, or it is said as standing (source cap only, above). `DroppedRowBack` no longer returns `kDbNone` for every take. |
 | MAJOR 4, one budget for two severities | `ItQxSay()` now covers the routine lines only (`recorded`, `RIDES`). `ItQxErrSay(kind)` gives each ERROR kind its own budget (each refusal reason, not a job, put back, lost, escaped, takeReask, takeStands), with the first 20 lines then every 100th (`rcgive::SayNth`). |
 
+## Fifth pass: the gate refuses only what is its business
+
+**What the in-game test showed** (the second install, the 049 DLL checked by hash, the other player present, 18 minutes). The
+safety half held: no dupes, no lost items, zero `boxOwnerUnpaired`, zero lone-change drops. But **nothing moved**. Every click logged
+one `quick transfer recorded` and then one or more `quick transfer REFUSED`. Some had `armed=0` (`the clicked item could not be read`,
+1 ms after the recorded call). Some had `src=0`, `shape=0` (`neither or both windows are this game's own characters`). Every refusal sets
+`ret[0] = kRcRefusedResult`, and the engine reads that as "the trade failed". So the refused follow-up call aborted the click the
+first call had just recorded.
+
+**The rule now** (`rcgive::ClickAct(gate, heldBox, shape, armed, rowOpen)`, run after `ClickGate`). Only a FIRST attempt by this game
+to move something into or out of a box another game writes, when that attempt cannot be recorded, is refused. Every other call
+passes through untouched: the original `RClickAutoTrade` runs, `ret` is upstream's, and `kRcRefusedResult` is never set.
+
+| call | answer |
+|---|---|
+| shape neither a give nor a take of this game's (`src=0` / `dst=0`, both ours, neither ours) | **pass** (`pass: notThisRoad`), whatever else the gate said |
+| `armed=0`, a row already open for this click (`ItRcRowOpenFor`: the same box key, shape, source and destination windows; the item is not in the key, and a row whose source object is gone counts) | **pass** (`pass: row already open`): the engine's follow-up call. This includes off the main thread and no row left |
+| `armed=0`, no row for this click, his box, a give or a take | **refused**, as before (the unrecordable first attempt) |
+| `armed=1` that cannot be recorded (no row left, its row full, e.g. the 33rd unit of a Shift+Right-Click) | **refused**, as before. A read item names something the call would move, so it is a first attempt even with a row open |
+| a box this game or nobody writes | unchanged: the two old refusals (off the main thread, no row left) |
+
+The row lookup runs only on the main thread (`g_rcRow` is main-thread data, and `heldBox` is only ever set there). A pass is
+counted `itemQuick passed[notThisRoad,rowOpen]`. Its Info line is said at most once a minute, with the branch that ran. The
+`REFUSED` ERROR line (rate-limited per kind) is now said only for a refused call. `refusedNotThisRoad` is no longer counted.
+
+**Residuals.**
+- A follow-up call is recognised by its row. If the drain had already taken the row between the two calls (they are about 1 ms
+  apart in the log), the follow-up has no row and is refused as before. The next log's `passed` / `refused` counts show whether this
+  happens.
+- A pass runs the engine's own call unrecorded. For a not-this-road call nothing of it is this game's. For a follow-up call the item
+  it names is already gone from its cell.
+
 ## Tests
 
 - **New:** `t_inv049_quick_transfer` and `t_inv049_stuck_ask` in `suite_part3.cpp`, registered in `suite.h` / `test_main.cpp`.
@@ -178,6 +210,23 @@ writer's record (`ItDropReask` → P109 re-read), but the character half is not 
     → `kDbReask` / `kDbStands`, never `kDbNone`; the line budget (a refusal after 25 routine lines is said).
   - **Four mutations** each failed a new test: dropping the `landOpen` exception; the unsigned age; `DroppedRowBack` returning
     `kDbNone` for a take; the removal never riding.
+- **Fifth pass, run here.** `suite_part3.cpp` was compiled whole with `g++ -std=c++11` and the MSVC shim (`io.h`, `_snprintf_s`,
+  `_finite`, `_Interlocked*`), linked with `cfgtext.cpp`, `clockmath.cpp`, `storemeta.cpp` and `writerladder.cpp`, and the
+  inventory tests were run: `t_inv2b_direct_writes`, `t_inv2a_net_diff`, `t_inv046_handback_merge`, `t_inv047_host_edits`,
+  `t_inv048_arrange`, `t_inv048_arrange_send`, `t_inv049_quick_transfer`, `t_inv049_stuck_ask` and `t_inv4_owner_writer`.
+  Result: **0 failures**.
+  - New block `3b` in `t_inv049_quick_transfer` (`ClickAct`):
+    - shape not ours → pass, on or off the main thread, never refused;
+    - `armed=0` with an open row → pass (give and take);
+    - `armed=0`, no row, their box → refused;
+    - off main / no row left on a follow-up call → pass, but on a first attempt → refused;
+    - a read item whose row is full → refused;
+    - a box this game writes → the old two refusals;
+    - the pass names (`pass: notThisRoad`, `pass: row already open`).
+  - **Three mutations** each failed it: a not-this-road call refused; a row-open pass for a read item; a follow-up off the main
+    thread refused.
+- **Not compiled (fifth pass):** the `items.cpp` side (`ItRcRowOpenFor`, the detour's pass branch and its Info line, the two new
+  report counters). It was reviewed by hand only.
 - **Not compiled (fourth pass):** the `items.cpp` side (`HdAskTick`, `ItRcQuickNotJob`'s take arm, `ItRcGiveJobBuild`'s next
   free turn, `ItBoxTakeFor` and the lone arm, `ItQxErrSay`). It was reviewed by hand only. CI's VS2010 build is the first compile.
 - **Not compiled:** the `items.cpp` changes (the detour gate, `ItRcQuickNotJob`, `ItQxRowFor`, the `HdAskTick` clock,
@@ -232,9 +281,20 @@ then the LAND's answer. There must be **no** `P105 hold <id> ENDED BY THE CLOCK`
 
 followed by the box's ordinary apply / load trace with 2 ore. The `held=request-open` line must not repeat past about 45 s.
 
+**Fifth pass, a right-click / Shift+Right-Click on his box:** the item moves. The log reads `quick transfer recorded: …`,
+then at most once a minute:
+
+```
+[ITEMS] quick transfer on box '1875-…' (another game writes it) pass: row already open - the gate said 'the clicked item could not be read …', the call runs untouched [windows read src=1 dst=1 shape=2 armed=0 rowFree=0 rowOpen=1] (itemQuick passed[notThisRoad,rowOpen]=0,N; at most one such line a minute)
+```
+
+and for the `src=0` calls `… pass: notThisRoad - the gate said 'neither or both windows …'`. A `quick transfer REFUSED` right after a
+`recorded` line for the same click must not appear. If it does with `rowOpen` absent, see the drain residual in the fifth-pass section.
+
 **REPORT tokens:**
 
-- `itemQuick[recorded,refusedNotThisRoad,refusedUnread,refusedFull,refusedOffMain,rowsNotJob,putBack,lost,escaped,takeRides,takeReask,takeStands]`:
+- `itemQuick[recorded,refusedNotThisRoad,refusedUnread,refusedFull,refusedOffMain,rowsNotJob,putBack,lost,escaped,takeRides,takeReask,takeStands,passedNotThisRoad,passedRowOpen]`:
   we want `recorded` > 0, `lost` = `escaped` = `takeStands` = 0, and `takeRides` > 0 after a take whose removal rang separately.
+  Fifth pass: `refusedNotThisRoad` = 0, and `passedRowOpen` > 0 after a click whose follow-up call came.
 - `askStuck[rows,boxes]`.
 - `boxLiveHeld[request,…]` should stop climbing.
