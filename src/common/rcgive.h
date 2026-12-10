@@ -660,7 +660,11 @@ inline int ClickAct(int gate, int heldBox, int shape, int armed, int rowOpen)
 {
     if (gate == kQgGo) return kQaGo;
     if (heldBox == 0) return kQaRefuse;
-    if (shape == kQsUnreadSide) return kQaRefuse;   /* sixth pass: unknown is not "not ours" - never a pass */
+    if (shape == kQsUnreadSide)
+        return (rowOpen != 0) ? kQaPassRowOpen : kQaRefuse;   /* sixth pass: unknown is not "not ours".
+             An unreadable window is refused - unless a row for this click is already open, in which
+             case the call is the engine's follow-up for a click we recorded and the row carries it.
+             Refusing that one again is the fifth pass's "nothing moved" bug. */
     if (shape == kQsNotThisRoad) return kQaPassNotThisRoad;
     if (armed == 0 && rowOpen != 0) return kQaPassRowOpen;
     return kQaRefuse;

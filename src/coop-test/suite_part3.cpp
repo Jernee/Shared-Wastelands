@@ -9498,10 +9498,15 @@ void t_inv049_quick_transfer()
             Fail("shape: both windows read - ClickShape as before");
         if (ClickShape(2, 1) != kQsNotThisRoad || ClickShape(0, 7) != kQsTake) Fail("shape: normalized booleans");
         if (ClickGate(1, kQsUnreadSide, 0, 0, 1) != kQgUnreadSide) Fail("gate: unreadable window and his box - kQgUnreadSide");
+        /* sixth+ pass: an unreadable window is refused only when nothing carries the click. A call that
+           arrives after the click was recorded (rowOpen) is the engine's follow-up and must pass, or
+           the refusal cancels a transfer that is already on its way (fifth pass, "nothing moved"). */
         if (ClickAct(ClickGate(1, kQsUnreadSide, 0, 0, 1), 1, kQsUnreadSide, 0, 0) != kQaRefuse
-            || ClickAct(ClickGate(1, kQsUnreadSide, 0, 0, 1), 1, kQsUnreadSide, 0, 1) != kQaRefuse
-            || ClickAct(ClickGate(1, kQsUnreadSide, 1, 1, 1), 1, kQsUnreadSide, 1, 1) != kQaRefuse)
-            Fail("act: unreadable window and his box - refused, never passed (unknown is not not-ours)");
+            || ClickAct(ClickGate(1, kQsUnreadSide, 1, 1, 0), 1, kQsUnreadSide, 1, 0) != kQaRefuse)
+            Fail("act: unreadable window, no row open - refused");
+        if (ClickAct(ClickGate(1, kQsUnreadSide, 0, 0, 1), 1, kQsUnreadSide, 0, 1) != kQaPassRowOpen
+            || ClickAct(ClickGate(1, kQsUnreadSide, 1, 1, 1), 1, kQsUnreadSide, 1, 1) != kQaPassRowOpen)
+            Fail("act: unreadable window but a row is open - passed (the row carries it)");
         if (ClickGate(0, kQsUnreadSide, 0, 0, 1) != kQgGo || ClickGate(0, kQsUnreadSide, 0, 0, 0) != kQgGo
             || ClickAct(ClickGate(0, kQsUnreadSide, 0, 0, 1), 0, kQsUnreadSide, 0, 0) != kQaGo)
             Fail("act: unreadable window and no box another game writes - passes (upstream keeps what it did)");

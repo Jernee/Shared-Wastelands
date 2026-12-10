@@ -101,8 +101,12 @@ jobs:
           foreach ($dll in @('msvcr100.dll','msvcp100.dll')) {
             $found = Get-ChildItem 'C:\tools\vc2010\extract\vc_stdamd64' -Recurse -Filter $dll | Select-Object -First 1
             if ($found) {
-              Copy-Item $found.FullName 'C:\tools\vc2010\VC\bin\amd64\' -Force
-              Write-Host "copied $dll from $($found.FullName)"
+              $dst = 'C:\tools\vc2010\VC\bin\amd64\' + $dll
+              if ($found.FullName -eq $dst) { Write-Host "kept $dll in place (same file through the VC junction)" }
+              else {
+                Copy-Item $found.FullName $dst -Force
+                Write-Host "copied $dll from $($found.FullName)"
+              }
             } else { Write-Host "WARNING: $dll not found in the SDK extraction" }
           }
           # The Windows SDK ships the compiler but not the C++ standard library headers/libs.
