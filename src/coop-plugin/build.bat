@@ -160,6 +160,13 @@ if errorlevel 1 (
     echo BUILD FAILED ^(plugin compile^)
     exit /b 1
 )
+rem COMPILE-ONLY (CI pre-check): everything above is the compile, so stop here. The link, the import gate,
+rem the signature tables and the test suite are what a compile failure never reaches - this makes the loop
+rem a few minutes instead of a quarter of an hour.
+if defined SW_COMPILE_ONLY (
+    echo [STEP] compile-only: all sources compiled, stopping before the link %time%
+    exit /b 0
+)
 set PLUGIN_OBJ=
 for %%F in (%PLUGIN_SRC%) do call :plugin_obj %%~nF
 echo [STEP] plugin link %time%
