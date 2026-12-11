@@ -15936,6 +15936,28 @@ int BdApplyOne(const std::string& key, BdStatePend& s)
     std::sprintf(line, "[BUILD] <- STATE applied key=%.63s %.2f/%.2f complete=%d broken=%d mats=%d/%d (sent %.2f/%.2f complete=%d broken=%d)%s%s%s", key.c_str(),
                  ap, an, ac, brokenNow, (int)m.nMats, matsLive, m.progress, m.needed, (int)m.complete, (int)m.broken,
                  completeCalled ? (std::strcmp(BdCompleteNowWord(), "999") == 0 ? " via vt+0x230(999)" : " via vt+0x230(FLT_MAX)") : "", s.fromPlace ? " from=PLACE" : "", wall != 0 ? (wallOwn > 0 ? " wall(own)" : " wall(group)") : "");
+    /* build-mats, measure first: the line above says how MANY material entries came (mats=%d/%d) but not
+       what they carried. A player reported 0/8 on his screen where the owner had 7/8 - with nMats above
+       matsLive the engine's own array is shorter than the message's and the order may differ, so the
+       delivered values can land on the wrong material or not at all. Print both sides; the next test then
+       says whether the owner sent 7.0 and we dropped it, or sent 0.0. */
+    {
+        char matsIn[180]; matsIn[0] = 0;
+        for (int mi = 0; mi < (int)m.nMats && mi < (int)coopbuild::kBuildMaxMats; ++mi)
+        {
+            const size_t at = std::strlen(matsIn);
+            std::sprintf(matsIn + at, "%s%.2f", (mi != 0) ? "," : "", m.mats[mi]);
+        }
+        char matsOurs[180]; matsOurs[0] = 0;
+        for (int mi = 0; mi < r.nMats && mi < (int)coopbuild::kBuildMaxMats; ++mi)
+        {
+            const size_t at = std::strlen(matsOurs);
+            std::sprintf(matsOurs + at, "%s%.2f", (mi != 0) ? "," : "", r.mats[mi]);
+        }
+        char extra[420];
+        std::sprintf(extra, " matsIn=[%s] ours=[%s] engineMats=%d", matsIn, matsOurs, aTotal);
+        if (std::strlen(line) + std::strlen(extra) + 1 < sizeof(line)) std::strcat(line, extra);
+    }
     BdLogState(line);
     if (lc == 0 && ac != 0) ItFurnMarkStale(3);   /* T-454: the owner's STATE completed the copy (0 -> 1) */
     if (lc == 0 && ac != 0) ItParityCopyCompleted(b, key.c_str());   /* a box among the copies has an inventory now: its contents are asked */
