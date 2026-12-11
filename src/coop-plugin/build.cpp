@@ -15942,21 +15942,28 @@ int BdApplyOne(const std::string& key, BdStatePend& s)
        delivered values can land on the wrong material or not at all. Print both sides; the next test then
        says whether the owner sent 7.0 and we dropped it, or sent 0.0. */
     {
+        /* Bounded on both counts: a peer's float can be FLT_MAX and then %f prints ~43 characters, so
+           each value is clamped to a readable range and every write is given the remaining capacity.
+           MSVC 2010 has no snprintf; _snprintf_s with _TRUNCATE is the codebase's form. */
         char matsIn[180]; matsIn[0] = 0;
         for (int mi = 0; mi < (int)m.nMats && mi < (int)coopbuild::kBuildMaxMats; ++mi)
         {
             const size_t at = std::strlen(matsIn);
-            std::sprintf(matsIn + at, "%s%.2f", (mi != 0) ? "," : "", m.mats[mi]);
+            const float raw = m.mats[mi];
+            const float shown = (raw > 9999.0f) ? 9999.0f : ((raw < -9999.0f) ? -9999.0f : raw);
+            _snprintf_s(matsIn + at, sizeof(matsIn) - at, _TRUNCATE, "%s%.2f", (mi != 0) ? "," : "", shown);
         }
         char matsOurs[180]; matsOurs[0] = 0;
         for (int mi = 0; mi < r.nMats && mi < (int)coopbuild::kBuildMaxMats; ++mi)
         {
             const size_t at = std::strlen(matsOurs);
-            std::sprintf(matsOurs + at, "%s%.2f", (mi != 0) ? "," : "", r.mats[mi]);
+            const float raw = r.mats[mi];
+            const float shown = (raw > 9999.0f) ? 9999.0f : ((raw < -9999.0f) ? -9999.0f : raw);
+            _snprintf_s(matsOurs + at, sizeof(matsOurs) - at, _TRUNCATE, "%s%.2f", (mi != 0) ? "," : "", shown);
         }
         char extra[420];
-        std::sprintf(extra, " matsIn=[%s] ours=[%s] engineMats=%d", matsIn, matsOurs, aTotal);
-        if (std::strlen(line) + std::strlen(extra) + 1 < sizeof(line)) std::strcat(line, extra);
+        _snprintf_s(extra, sizeof(extra), _TRUNCATE, " matsIn=[%s] ours=[%s] engineMats=%d", matsIn, matsOurs, aTotal);
+        if (std::strlen(line) + std::strlen(extra) <= sizeof(line) - 1) std::strcat(line, extra);
     }
     BdLogState(line);
     if (lc == 0 && ac != 0) ItFurnMarkStale(3);   /* T-454: the owner's STATE completed the copy (0 -> 1) */
