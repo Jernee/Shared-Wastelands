@@ -187,7 +187,9 @@ rem InputManager and UString calls on top of those, and a name that is not there
 rem panel look wrong - IT STOPS THE DLL LOADING, which removes every co-op feature at once. So the
 rem check is a GATE and it runs here, before tools\deploy.ps1 can ever see this DLL.
 rem The game path is .modding\01-environment.md's.
-set GAMEMYGUI=C:\Program Files (x86)\Steam\steamapps\common\Kenshi\MyGUIEngine_x64.dll
+rem build-mats: overridable, so a machine whose game lives outside Steam's default path can run this
+rem gate against its real DLL (and CI keeps the default). Nothing else changes.
+if not defined GAMEMYGUI set GAMEMYGUI=C:\Program Files (x86)\Steam\steamapps\common\Kenshi\MyGUIEngine_x64.dll
 if not exist "%GAMEMYGUI%" (
     echo BUILD FAILED ^(import gate: the game's MyGUIEngine_x64.dll is not at "%GAMEMYGUI%"^)
     exit /b 1
