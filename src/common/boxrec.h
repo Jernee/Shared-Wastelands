@@ -1698,6 +1698,14 @@ inline int BoxLiveChoice(int haveMine, unsigned int mineGen, unsigned int keptGe
     if (makerHold != 0) return kBlvHoldMaker;
     return kBlvApply;
 }
+/* inventory-049: THE BOX'S BACKSTOP ON A STUCK ASK. stuckEnded: this game ended, by the wall clock (coophold::AskRowStuck), the
+   asks on this box that held its record out; stillOpen: an ask on it is open now. A box whose only open asks were ended that way
+   takes the record now: the request-open hold is off, and so is the after-request wait (that ask will never be served, so there is
+   no older record to wait out). 1 = the hold and the wait are skipped for this record. */
+inline int BoxLiveStuckRelease(int stuckEnded, int stillOpen)
+{
+    return (stuckEnded != 0 && stillOpen == 0) ? 1 : 0;
+}
 inline const char* BoxLiveWhy(int c)
 {
     return c == kBlvApply ? "apply" : c == kBlvNotNeeded ? "not-needed" : c == kBlvHoldRequest ? "request-open" : c == kBlvHoldPending ? "move-pending"

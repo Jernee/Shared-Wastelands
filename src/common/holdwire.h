@@ -196,6 +196,91 @@ inline int HoldRoomOk(int available, int openHolds)
 {
     return (available >= openHolds + 2) ? 1 : 0;
 }
+/* inventory-048 (second pass): A BATCH of n moves inside one box (an Arrange), every HOLD sent before any LAND - room for all n holds,
+   their n lands and one land for every open hold not yet landed (HoldRoomOk n times over, n = 1 is HoldRoomOk), and at most cap of
+   them (the writer's hold table must take them all at once: a hold it refuses busy would leave its LAND ahead of it). 0 = the batch
+   does not go (the caller says so; nothing of it is sent). */
+inline int BatchRoomOk(int available, int openHolds, int n, int cap)
+{
+    if (n <= 0 || n > cap) return 0;
+    return (available >= openHolds + 2 * n) ? 1 : 0;
+}
+/* inventory-048: a LAND of an in-box move, answered - 1 = the writer has it exactly where this game put it (its publication carries
+   that cell); 0 = refused, or landed elsewhere (old / free / kept): this game's cell for that record is not kept. An answer with no
+   'LND1' block is read as exact, as AnswerAction reads it. */
+inline int LandKeptExact(int ok, int landHas, int where)
+{
+    if (ok == 0) return 0;
+    return (landHas == 0 || where == kWhereExact) ? 1 : 0;
+}
+
+/* inventory-047 (host edits in another player's box): THE ASKER'S TIMER ON ONE ROW, each drain. kind 0 HOLD, 1 LAND; landRowOpen: a
+   HOLD's LAND row is open (not done); overdue: coopgshow::RowDue said send; silent: re-asks this row made with no answer of any kind
+   between them. A granted HOLD has no timer (it ends on an event); a landed HOLD whose LAND is open is carried by that LAND. A landed
+   HOLD with no LAND open is timed too - before, it was skipped and sat open for good, its box pending (never re-read) over this
+   copy's change - but it is never sent again: a HOLD after its own LAND is the overtaking order fold 2 guards (HoldPreStep), so at
+   its timeout it is given up at once. A LAND is GIVEN UP after `cap` silent re-asks: the writer never answered, so the box is re-read
+   instead of asking forever (before, a LAND asked forever). A HOLD still on the cursor keeps asking (its drop lands it). */
+const int kAtSkip = 0, kAtWait = 1, kAtAsk = 2, kAtGiveUp = 3;
+const int kSilentAskCap = 6;   /* kHdTimeoutMs apart: about a minute of silence */
+inline int AskRowTimer(int kind, int granted, int landed, int landRowOpen, int overdue, int silent, int cap)
+{
+    if (kind == 0 && granted != 0) return kAtSkip;
+    if (kind == 0 && landed != 0 && landRowOpen != 0) return kAtSkip;
+    if (overdue == 0) return kAtWait;
+    if (kind == 0 && landed != 0) return kAtGiveUp;
+    if (kind == 1 && silent >= cap) return kAtGiveUp;
+    return kAtAsk;
+}
+/* inventory-049: THE ROW'S WALL CLOCK. AskRowTimer gives up only on silence: an answer of any kind resets `silent`, so a writer that
+   answers notWriter / busy on every re-ask kept the row open for good, and with it the box's request-open hold (coopbrec::
+   BoxLiveChoice) - the writer's record never went in (Iron Refinery IV, held=request-open for minutes). A granted HOLD with no LAND
+   has no timer at all. Every open row now ends once it has been open `capMs` (openMs: since it was first sent; re-asks keep the
+   same id and do not restart it), answered or not, with one exception: a granted HOLD whose item is still on this player's cursor
+   (the player is still carrying it - its drop lands it, an escape puts it back). 1 = give it up now, as the silent give-up does.
+   inventory-049 fourth pass: and a granted HOLD whose LAND row is open (landOpen, the same test AskRowTimer's landRowOpen reads) -
+   the drop has happened, the cursor is clear, and that LAND carries its own clock. Before, holding the item 45 s and then dropping
+   it ended the HOLD on the next tick, and the 0 s old LAND with it: a valid drop was aborted. */
+const unsigned int kAskOpenCapMs = 45000u;
+inline int AskRowStuck(int kind, int granted, int onCursor, int landOpen, unsigned int openMs, unsigned int capMs)
+{
+    if (openMs < capMs) return 0;
+    if (kind == 0 && granted != 0 && onCursor != 0) return 0;
+    if (kind == 0 && granted != 0 && landOpen != 0) return 0;
+    return 1;
+}
+/* inventory-049 fourth pass: HOW LONG A ROW HAS BEEN OPEN, wrap-safe. opened: the row's clock was started (HdAskOpenedNote); openedAt:
+   GetTickCount then; now: the tick's own reading, which may have been taken BEFORE the row was opened (HdTick reads it once, then
+   HdQueueTick sends rows). A plain `now - openedAt` was then ~4.29e9 and the row died the tick it was born. A negative age is 0;
+   GetTickCount's own wrap (49.7 days) still reads as the true age, since it is a signed difference of two close readings. */
+inline unsigned int AskOpenMs(int opened, unsigned int openedAt, unsigned int now)
+{
+    if (opened == 0) return 0u;
+    const int age = (int)(now - openedAt);
+    return (age < 0) ? 0u : (unsigned int)age;
+}
+
+/* inventory-047: WHICH GAME A BOX REQUEST GOES TO, by the owner rule (before the area rule). live: the owner rung read now -
+   kTsLiveHeld (another player's game writes it, liveSlot), kTsLiveMine / kTsLiveArea (this game writes it / not player-owned: the
+   area rule decides), kTsLiveNone (the rung gave no answer here - the box not resolved, its position unread, the owner's map stale
+   or unresolved). bookedPeer / bookedSlot: the owner this game last booked for the key (the drain's own verdict, ItOwnKeyNote) when
+   that was another player. Before, kTsLiveNone fell to the area rule, which names nobody when this game holds the area - a
+   request about another player's box then went to the session peer whoever that was. -1 = the area rule decides. */
+const int kTsLiveNone = 0, kTsLiveHeld = 1, kTsLiveMine = 2, kTsLiveArea = 3;
+inline int RequestOwnerSlot(int live, int liveSlot, int bookedPeer, int bookedSlot, int mySlot)
+{
+    if (live == kTsLiveHeld && liveSlot >= 0 && liveSlot != mySlot) return liveSlot;
+    if (live == kTsLiveNone && bookedPeer != 0 && bookedSlot >= 0 && bookedSlot != mySlot) return bookedSlot;
+    return -1;
+}
+
+/* inventory-047: A LONE CHANGE TO A BOX ANOTHER PLAYER'S GAME WRITES (no request form: a merge, a split, an add or a remove with no
+   other half). 1 = it rides a HOLD / LAND of ours already open on that box, whose writer is known (the drag it came with - the writer
+   applies the drop, and the box is re-read once that request is answered); 0 = nothing carries it (dropped, the box re-asked). */
+inline int LoneChangeRides(int requestOpen, int ownerSlot)
+{
+    return (requestOpen != 0 && ownerSlot >= 0) ? 1 : 0;
+}
 
 /* FOLD 2 (H1 / H2, 2026-10-02): A HOLD'S ITEM ON THE GROUND AT ITS BOX. When this game stops writing a box with a hold open on it,
    or a zone write finds no room, the kept item is dropped at the box on the one drop road (announced to every game). d: the drop's

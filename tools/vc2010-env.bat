@@ -25,6 +25,7 @@ if not defined COOP_BOOST call :findboost "%~dp0.."
 if not defined COOP_BOOST for /f "delims=" %%G in ('git -C "%~dp0.." rev-parse --path-format^=absolute --git-common-dir 2^>nul') do call :findboost "%%G\.."
 if not defined COOP_BOOST echo vc2010-env: boost_1_60_0 not found - set COOP_BOOST to its folder if this build needs boost
 
+if exist "%VC2010%\VC\redist\x64\Microsoft.VC100.CRT" set PATH=%VC2010%\VC\redist\x64\Microsoft.VC100.CRT;%PATH%
 set PATH=%VC2010%\VC\bin\amd64;%VC2010%\VC\bin;%PATH%
 rem NOTE: boost root is boost_1_60_0 (headers are included as <boost/...>), NOT boost_1_60_0\boost.
 set INCLUDE=%VC2010%\VC\include;%VC2010%\SDK\Include;%COOP_OGRE_MYGUI%\include;%COOP_BOOST%

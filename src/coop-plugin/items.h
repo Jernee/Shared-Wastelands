@@ -553,6 +553,11 @@ void BoxRecSeenMove(const std::string& key);   /* MAIN THREAD (ApplyItemMove): a
 /* this game's own take or put on a box was just asked of its writer (the ask path, at the send): a player's box another game writes
    remembers the newest generation kept or in the box at that moment, so an ask answered between two scans is still waited for */
 void BoxAskOpened(const char* key);
+/* inventory-049 eighth pass, MAIN THREAD. BoxKeptSidUnits: the units of `sid` (base sid, top level) in the newest kept record of a
+   player's box another game writes; *have 1 = such a record is kept (else 0 and the answer 0). BoxShowsNewestRecord: 1 = this game's
+   copy of that box shows the newest kept record (its generation is not below it), 0 = it is behind it, -1 = no such record. */
+long long BoxKeptSidUnits(const char* key, const char* sid, int* have);
+int BoxShowsNewestRecord(const char* key);
 void BoxRecTick(unsigned long now);
 void BoxRefuseArrive(const std::vector<char>& payload);
 /* MAIN THREAD: BOX_TAKEN (80) - this game's write of a box record is stored: its own write becomes the kept record, and the

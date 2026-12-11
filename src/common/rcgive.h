@@ -566,4 +566,319 @@ inline std::string BFacText(const BFac& f)
         + " built=" + std::to_string((long long)f.built) + " gateIn=" + std::to_string((long long)BFacGateIn(f));
 }
 
+/* ---- inventory-049: THE QUICK TRANSFER (right-click, Shift+Right-Click) ON A BOX ANOTHER GAME WRITES ----
+   The engine's quick transfer is InventoryGUI::RClickAutoTrade 0x713150. Shift+Right-Click is the same call made again by the
+   engine's shift loop 0x713D60, once per unit, while it answers OK. Every call goes through the right-click detour, before the engine
+   moves anything. A stack's source count is lowered with a raw write that rings nothing, so the call's own record (the row) is the
+   only thing that knows the source. A click on a box another game writes that is NOT recorded cannot become a request at the drain.
+   Before, it went ahead anyway: its box half reached the drain as a lone change and was dropped, and the unit it took off our
+   character was lost, or the unit it put on our character was duplicated.
+
+   The shape of a click: one side is one of this game's own characters, the other is not - a GIVE (our character is the source) or
+   a TAKE (our character is the destination). Anything else is not this road. */
+/* inventory-049 sixth pass: kQsNotThisRoad means only "both windows were READ, and the click is not this game's". A window that could
+   not be read (ItRcSide 0: no inventory, an owner neither a character nor a building, an addressee neither a character nor a box -
+   a backpack's window) is kQsUnreadSide: unknown, never "not ours" (ClickShapeRead). */
+const int kQsNotThisRoad = 0, kQsGive = 1, kQsTake = 2, kQsUnreadSide = 3;
+inline int ClickShape(int srcOurs, int dstOurs)
+{
+    if ((srcOurs != 0) == (dstOurs != 0)) return kQsNotThisRoad;
+    return (srcOurs != 0) ? kQsGive : kQsTake;
+}
+inline int ClickShapeRead(int srcRead, int dstRead, int srcOurs, int dstOurs)
+{
+    if (srcRead == 0 || dstRead == 0) return kQsUnreadSide;
+    return ClickShape(srcOurs, dstOurs);
+}
+inline int ClickShapeIsRoad(int shape) { return (shape == kQsGive || shape == kQsTake) ? 1 : 0; }
+/* The request a recorded click becomes at the drain (ItRcGiveRun -> ItCrossTransfer, a drag's give / take road), per destination
+   object: dir 1 a GIVE (the source is our character, the other game is asked to take the units into the box), 0 a TAKE (the box is
+   the source, the other game is asked to hand the units over); srcOp 1 = the whole object left its source cell (the last unit), 3 =
+   units off a stack that stays (the raw-write arm). units: that object's share. A piece the source cannot take back is not a
+   request: it goes back (kPrNone). */
+struct QuickRequest { int dir; int srcOp; int units; int road; };
+const int kPrNone = -1;
+inline QuickRequest QuickRequestOf(int shape, int gone, int now, int gain, int ready)
+{
+    QuickRequest q;
+    q.dir = (shape == kQsGive) ? 1 : 0;
+    q.road = (ClickShapeIsRoad(shape) == 0 || gain <= 0 || ready == 0) ? kPrNone : PieceRoad(q.dir, gone, now, gain);
+    q.srcOp = (q.road == kPrSplit) ? 3 : 1;
+    q.units = (q.road == kPrNone) ? 0 : gain;
+    return q;
+}
+
+/* THE CLICK'S GATE, before the engine moves anything. heldBox: one of the two windows is a box another game writes (its verdict on
+   the main thread: kBoxHeld); shape: ClickShape; armed: the click's item was read (its object, cell, count and record); rowFree: a
+   row is left to record it (its own shift-click's open row, or a free one); onMain: the click is on the main thread.
+   0 = the click goes ahead (recorded when it is this road's). Otherwise the click is refused (the engine's own refusal result),
+   and the reason is returned. For a box this game or nobody writes, only the old two refusals apply, unchanged (off the main
+   thread with a click of this road, no row left). For a box another game writes, a click that cannot be recorded is refused too: an
+   unrecorded change there has no request form, so it would stay on this game's copy only. */
+/* sixth pass: kQgUnreadSide - a box another game writes in one window and the other window could not be read (shape kQsUnreadSide):
+   whether the click is this game's to move is unknown, and an unrecorded change there is the dupe / loss, so it is refused. For a box
+   this game or nobody writes, an unread window is not this road (the click goes, as before). */
+const int kQgGo = 0, kQgOffMain = 1, kQgRowFull = 2, kQgNotThisRoad = 3, kQgUnread = 4, kQgUnreadSide = 5;
+inline int ClickGate(int heldBox, int shape, int armed, int rowFree, int onMain)
+{
+    const int road = ClickShapeIsRoad(shape);
+    if (heldBox == 0)
+    {
+        if (RefuseOffMain(road, onMain) != 0) return kQgOffMain;
+        return (RefuseUnrecorded(armed, rowFree != 0 ? 0 : -1) != 0) ? kQgRowFull : kQgGo;
+    }
+    if (onMain == 0) return kQgOffMain;
+    if (shape == kQsUnreadSide) return kQgUnreadSide;
+    if (road == 0) return kQgNotThisRoad;
+    if (armed == 0) return kQgUnread;
+    return (rowFree == 0) ? kQgRowFull : kQgGo;
+}
+inline const char* ClickGateName(int g)
+{
+    return g == kQgGo ? "go" : g == kQgOffMain ? "off the main thread" : g == kQgRowFull ? "no row left to record it"
+         : g == kQgNotThisRoad ? "neither or both windows are this game's own characters (a box another game writes and a character this"
+                                 " game does not run: nothing of it is this game's to move)"
+         : g == kQgUnread ? "the clicked item could not be read (its section, cell, count or record)"
+         : g == kQgUnreadSide ? "the other window could not be read (no inventory, neither a character nor a box, or a pack no character"
+                                " of this game's can be named for - the pack's case is on this line):"
+                                " whether the click is this game's is unknown" : "?";
+}
+/* inventory-049 fifth pass: WHAT THE DETOUR DOES WITH A GATE THAT SAID NO. A refusal sets the engine's refusal result, and the engine
+   takes that as "the trade failed": a refused call right after a recorded one aborts the recorded click. So on a box another game
+   writes, only a FIRST attempt that cannot be recorded is refused; every other call passes through untouched (the original runs, the
+   result is upstream's):
+     kQaPassNotThisRoad - both windows read, neither a give nor a take of this game's: nothing of the click is this game's to move
+                          (sixth pass: a window that could not be read, kQsUnreadSide, is refused instead - unknown is not "not ours");
+     kQaPassRowOpen     - the item could not be read (armed 0) and a row is already open for this click (rowOpen: the same box, shape
+                          and windows - not the item, which the first call took): the engine's follow-up call for a recorded click.
+                          It passes whatever else the gate said (off the main thread, no row left);
+     kQaRefuse          - anything else the gate refused: the unrecordable first attempt (and, for a box this game or nobody writes,
+                          the two old refusals, unchanged).
+   A call whose item WAS read (armed 1) names something it would move, so it is a first attempt even when a row is open: its row
+   full (the 33rd unit of a Shift+Right-Click) is still refused. */
+const int kQaGo = 0, kQaRefuse = 1, kQaPassNotThisRoad = 2, kQaPassRowOpen = 3;
+inline int ClickAct(int gate, int heldBox, int shape, int armed, int rowOpen)
+{
+    if (gate == kQgGo) return kQaGo;
+    if (heldBox == 0) return kQaRefuse;
+    /* sixth pass: kQsUnreadSide (a window not read - a backpack) is refused, and it is exactly here
+       that the engine's follow-up call arrives: the item is gone (armed 0) and a row for this click is
+       already open. The generic rule below lets that one through - refusing it cancels a transfer that
+       is already recorded (the fifth pass's "nothing moved"). An armed call is never a follow-up. */
+    if (shape == kQsNotThisRoad) return kQaPassNotThisRoad;
+    if (armed == 0 && rowOpen != 0) return kQaPassRowOpen;
+    return kQaRefuse;
+}
+inline const char* ClickActName(int a)
+{
+    return a == kQaGo ? "go" : a == kQaRefuse ? "refuse" : a == kQaPassNotThisRoad ? "pass: notThisRoad" : a == kQaPassRowOpen ? "pass: row already open" : "?";
+}
+/* inventory-049 seventh pass: A PACK'S WINDOW IS A WINDOW THIS GAME CAN OWN. A pack's own inventory is owned by the pack item
+   (ItOwnerOf kOwnBackpack), not a character, so the sixth pass read it as unknown and refused every click between a worn pack and his
+   box. The pack is not unknown: its location (the pack item's own section and cell, read as the bag road reads it) and its parent,
+   found by the bag road's own pointer compare (ItBagResolveEntry), name the character that wears it. That character is the window's
+   side, with the pack's path (bagPath) - the very form a pack move takes at the drain, so the row's sides compare with the ring's.
+     onMain:      the window is read on the main thread (the parent walk is main-thread only);
+     locRead:     the pack item reads as in an inventory, with a section and a cell (else it is on the ground, or a pack filled on a
+                  copy before it is placed - no parent to name);
+     resolved:    the bag road found the pack at that cell (or by a scan) on a loaded character or a live box;
+     nested:      not found at the top level, but inside another pack (two or more levels down - the item road has no form for it);
+     parentIsBox: the parent found is a box, not a character.
+   kPkChar is a side (the parent character, with the path); every other answer is a window not read, named on the refusal line. */
+const int kPkChar = 0, kPkUnparented = 1, kPkInPack = 2, kPkInBox = 3, kPkNoParent = 4, kPkOffMain = 5, kPkNotPack = 6;
+inline int PackSideOf(int onMain, int locRead, int resolved, int nested, int parentIsBox)
+{
+    if (onMain == 0) return kPkOffMain;
+    if (locRead == 0) return kPkUnparented;
+    if (resolved == 0) return (nested != 0) ? kPkInPack : kPkNoParent;
+    return (parentIsBox != 0) ? kPkInBox : kPkChar;
+}
+inline const char* PackSideName(int v)
+{
+    return v == kPkChar ? "a pack worn by (or carried on) a character - that character's side"
+         : v == kPkUnparented ? "a pack in no inventory (on the ground, or filled on a copy before it was placed)"
+         : v == kPkInPack ? "a pack inside another pack (two or more levels down - no request form)"
+         : v == kPkInBox ? "a pack inside a box (not a character's)"
+         : v == kPkNoParent ? "a pack no loaded character or live box holds (it moved again, or this game cannot name its holder)"
+         : v == kPkOffMain ? "a pack's window read off the main thread" : v == kPkNotPack ? "not a pack" : "?";
+}
+/* A destination change INSIDE A PACK counts toward a row's pieces only when it is inside the very pack the row's own window shows:
+   entryHas / sideHas: the change's and the row's side's bagPath.has (0 none, 1 one level - the road's form, 2 deeper); samePath: the
+   two paths name the same section and cell on the same parent. Everything else inside a pack stays uncounted (the back road), as
+   before. 1 = count it. */
+inline int PackPieceCounts(int entryHas, int sideHas, int samePath)
+{
+    if (entryHas == 0) return 1;
+    return (entryHas == 1 && sideHas == 1 && samePath != 0) ? 1 : 0;
+}
+
+/* inventory-049 seventh pass: A BOX MUST NOT FLICKER WHILE OUR OWN QUICK TRANSFER IS IN FLIGHT. A click recorded on a box another game
+   writes (a row) is this game's change to that box from the moment the engine made it here until the writer's answer: first the row
+   (recorded, not drained yet - a take's box side rings nothing, so the drain's ring cannot see it), then its requests (sent, waiting
+   for their answers). While it is open the box's live apply holds (coopbrec::kBlvHoldRequest) - a record taken in now would undo our
+   change on screen and the answer would redo it. state: kQoRecorded / kQoSent; pendOpen: a request the row sent still waits for its
+   answer; ageMs: since the row was opened. A recorded row normally lives one drain - it is capped at kQoRecordedCapMs; a sent row ends
+   with its last answer and is capped at kQoSentCapMs (the request table lapses a request at 10 s). 1 = the row holds the box. */
+const int kQoFree = 0, kQoRecorded = 1, kQoSent = 2;
+const unsigned int kQoRecordedCapMs = 3000u, kQoSentCapMs = 15000u;
+inline int QuickRowHolds(int state, int pendOpen, unsigned int ageMs)
+{
+    if (state == kQoRecorded) return (ageMs < kQoRecordedCapMs) ? 1 : 0;
+    if (state == kQoSent) return (pendOpen != 0 && ageMs < kQoSentCapMs) ? 1 : 0;
+    return 0;
+}
+/* why a row that held stopped holding: 0 still holds, 1 answered (no request left open), 2 capped by the clock, 3 free */
+const int kQoHolds = 0, kQoAnswered = 1, kQoCapped = 2, kQoGone = 3;
+inline int QuickRowEnd(int state, int pendOpen, unsigned int ageMs)
+{
+    if (state != kQoRecorded && state != kQoSent) return kQoGone;
+    if (QuickRowHolds(state, pendOpen, ageMs) != 0) return kQoHolds;
+    return (state == kQoSent && pendOpen == 0) ? kQoAnswered : kQoCapped;
+}
+
+/* inventory-049 eighth pass: THE HOLD ENDS ON THE RECORD, NOT ON THE ANSWER. A writer answers a request in tens of milliseconds, but the
+   record it writes after serving it can come a second or more later, and a record written before it served the request can still arrive
+   in between. Released at the answer (kQoAnswered above), the row let that record in and the box lost the change on screen until the
+   next record put it back. So an answered row is not freed: it goes to kQoAwait, a third state. It no longer holds as "request open"
+   (QuickRowHolds answers 0 for it), but the box's live apply and the parity open answer keep every record that does not show the
+   change out (held=after-request), until a record shows it, the grace clock runs out, or the 15 s absolute cap is reached.
+   A record SHOWS the change when its units of the row's item reached what the click asked: expect = baseUnits + delta, where baseUnits
+   is the newest kept record's units of the item when the row's first request went out, plus every other open row's delta on the same
+   box and item, and delta = +units for a give and -units for a take. A give is shown when the record holds at least expect, and a take
+   when it holds at most max(expect, 0). baseHave 0 means no record was kept when the request went out, so there is nothing to compare,
+   and the first record releases the row (the old rule). The grace is 4 s, under the request table's 10 s lapse: a change the writer
+   refused outright (or never applies) does not hold the box for long. A row whose requests were all refused ends at the answer and is
+   never kQoAwait (QuickAnsweredNext). */
+const int kQoAwait = 3;
+const unsigned int kQoAwaitGraceMs = 4000u;
+const int kQoShown = 4, kQoGrace = 5;
+inline int QuickRecordShows(int give, int baseHave, long long baseUnits, long long recUnits, long long units)
+{
+    if (baseHave == 0 || units <= 0) return 1;
+    const long long expect = baseUnits + ((give != 0) ? units : -units);
+    if (give != 0) return (recUnits >= expect) ? 1 : 0;
+    return (recUnits <= ((expect > 0) ? expect : 0)) ? 1 : 0;
+}
+/* an awaiting row against one record (recordShows: QuickRecordShows of that record; 0 when there is no record to test, only the clock):
+   kQoHolds, kQoShown (released by the record), kQoGrace (the grace ran out), kQoCapped (the absolute cap since the click) */
+inline int QuickAwaitEnd(int recordShows, int allYes, unsigned int awaitMs, unsigned int ageMs)
+{
+    if (ageMs >= kQoSentCapMs) return kQoCapped;
+    if (recordShows != 0) return kQoShown;
+    /* ninth pass: a row whose requests were ALL answered yes waits for the writer's record for the whole
+       cap, not for the grace. In game its record was still stale 3.9 s after a yes - the grace expired, a
+       copy without the item went in, and the item vanished until a good record came. The grace is for a
+       row with a refusal in it: no record will ever show that change. */
+    if (allYes != 0) return kQoHolds;
+    if (awaitMs >= kQoAwaitGraceMs) return kQoGrace;
+    return kQoHolds;
+}
+/* an answered row: give 1 for a give into the box, 0 for a take; shown how many of its gives were shown in the box;
+   answeredOk the requests answered yes, answeredNo those refused (a lapse counts neither). kQoFree - end at the answer - for a
+   take, for a give with nothing shown, or when every request was refused; otherwise kQoAwait: the row waits for the writer's
+   record to show the change. */
+inline int QuickAnsweredNext(int give, int shown, int answeredOk, int answeredNo)
+{
+    /* tenth pass: a TAKE ends at its answer - the units have already left this game's copy of the box, so a hold
+       keeps showing what has gone; in game every take stalled (the writer's record lags seconds) and they stacked.
+       eleventh: a GIVE with NOTHING SHOWN ends at its answer too. The hold protects a copy that is on screen; when a
+       give merges onto a stack already in the box (rcgive::kQcRise - the writer builds that stack where it stands) or
+       no cell could be taken, nothing was shown, so there is nothing to protect and the writer's record is free to
+       update the stack at once. A shown copy still waits: its units sit in escrow and would be invisible. A row with
+       nothing but refusals ends as well - no record will ever show its change. */
+    if (give == 0) return kQoFree;
+    if (shown == 0) return kQoFree;
+    return (answeredNo > 0 && answeredOk == 0) ? kQoFree : kQoAwait;
+}
+/* 1 = an entry in `state`, `ageMs` old (since the click), `awaitMs` since its answer, is still live (the reaper's test) */
+inline int QuickRowLive(int state, int allYes, unsigned int ageMs, unsigned int awaitMs)
+{
+    if (state == kQoRecorded) return (ageMs < kQoRecordedCapMs) ? 1 : 0;
+    if (state == kQoSent) return (ageMs < kQoSentCapMs) ? 1 : 0;
+    /* ninth pass: the sweep must not cut an all-yes row at the grace either, or it reaps the very row
+       the hold is waiting on (the fix would be dead the moment a new click swept the table) */
+    if (state == kQoAwait) return (ageMs < kQoSentCapMs && (allYes != 0 || awaitMs < kQoAwaitGraceMs)) ? 1 : 0;
+    return 0;
+}
+
+/* inventory-049 eighth pass: THE CELL IS NOT INVENTED HERE. A quick give into a box another game writes is undone at the drain and its
+   units held in escrow (ItShowStart, kShowGive) - before this pass the box showed nothing of it from the drain until the writer's record,
+   and the record put it in the cell the writer chose. The request names a cell (ItemRequestMsg ownerX / ownerY - the cell this game's
+   engine used), and the writer places a new object exactly there when that cell is free on its copy (ItPlace, exact first), and moves
+   it only when it is taken. So the give is SHOWN in the box at exactly the named cell (a display copy, behind the applying guard, never
+   published) only when this game's copy can vouch for that cell:
+     newObject:  the engine made a new object in the box (after the undo the named cell is empty) - not units onto a stack already
+                 there: the writer builds a new stack for that at its own first free cell (ItOwnerGive never merges at the build);
+     notPack:    not a backpack (its contents are not copied);
+     current:    this game's copy shows the writer's newest kept record (BoxShowsNewestRecord) - else the engine chose the cell on an
+                 older layout, and the writer may have something there;
+     made:       a copy could be made and placed in exactly that cell.
+   Any other give is NOT shown: it appears when the writer's record brings it, in the writer's cell. A take names the cell it takes from
+   (its source in the box); its show road lifts the item out of that cell at once. No shape shows an item in a cell this game picked. */
+const int kQcShown = 0, kQcRise = 1, kQcPack = 2, kQcBehind = 3, kQcNotMade = 4;
+inline int QuickCellRule(int newObject, int notPack, int current, int made)
+{
+    if (newObject == 0) return kQcRise;
+    if (notPack == 0) return kQcPack;
+    if (current == 0) return kQcBehind;
+    return (made != 0) ? kQcShown : kQcNotMade;
+}
+inline const char* QuickCellName(int v)
+{
+    return v == kQcShown ? "shown in the box at the cell the request names (the writer places it there)"
+         : v == kQcRise ? "not shown: units onto a stack already in the box (the writer builds the stack in a cell of its own choosing)"
+         : v == kQcPack ? "not shown: a backpack (its contents are not copied)"
+         : v == kQcBehind ? "not shown: this game's copy is behind the writer's newest record (the cell was chosen on an older layout)"
+         : v == kQcNotMade ? "not shown: no copy could be made or placed in exactly that cell" : "?";
+}
+
+/* A RECORDED CLICK THAT DID NOT BECOME A JOB at the drain, on a box another game writes (heldBox). give: a GIVE; dstSeen: any change
+   rang in the destination inside the row's window, claimed by another road or not; srcStill: the source stack is still the object in
+   its cell; units: what the source lost. The raw write lowered our stack and nothing of it reached the box's writer:
+     kDbRaise - a give with nothing seen in the box: the units went nowhere a request can name, so they go back onto our stack (the
+                count is published from a live read, as a dropped row's is);
+     kDbLost  - a give whose stack is gone (the last unit left as itself and nothing in the box holds it) - said as an ERROR;
+     kDbNone  - anything else: a take (nothing of ours was lowered; our side's own changes keep their road), a change seen in the box
+                (another road has it, or it reaches the drain's lone-change arm, which says so), or a box this game writes. */
+/* inventory-049 fourth pass: A TAKE ROW THAT IS NOT A JOB MUST NOT STAND EITHER. Before, a take was kDbNone here: "said but not
+   undone". clickOnOurs: a change of the click's own item rang on our character inside the row's window (a not-a-job reason other than
+   "no change": another row at its turn, the source cap):
+     kDbReask  - nothing of the click reached our character: only this game's copy of the box moved (a raw write lowered its stack,
+                 or the last unit left it). That copy is re-read from its writer, which still holds the item: the take is undone;
+     kDbStands - the click's units are on our character and no request names them: said as an ERROR (a duplicate is possible). The
+                 job builder gives a held-box row another free turn of its own (ItRcGiveJobBuild), so only the source cap lands here.
+   A take that cannot be recorded never moves (ClickGate, before the engine). */
+const int kDbNone = 0, kDbRaise = 1, kDbLost = 2, kDbReask = 3, kDbStands = 4;
+inline int DroppedTakeBack(int heldBox, int clickOnOurs)
+{
+    if (heldBox == 0) return kDbNone;
+    return (clickOnOurs != 0) ? kDbStands : kDbReask;
+}
+/* give: as before. A take (give 0): DroppedTakeBack - dstSeen then counts the click's own changes on our character. */
+inline int DroppedRowBack(int heldBox, int give, int dstSeen, int srcStill, int units)
+{
+    if (give == 0) return DroppedTakeBack(heldBox, dstSeen);
+    if (heldBox == 0 || dstSeen != 0 || units <= 0) return kDbNone;
+    return (srcStill != 0) ? kDbRaise : kDbLost;
+}
+
+/* inventory-049 fourth pass: A TAKE'S BOX REMOVAL RIDES THE TAKE'S OWN REQUEST. A right-click take is a T-164 take request
+   (ItCrossTransfer dir 0, the "T-1260 take ... from uid 0" line). Its answer is the settle. A change to that box arriving at the
+   drain's owner lone-change arm was booked "a lone change with no request open on that box" (boxOwnerUnpaired) because the arm
+   counted only a P105 HOLD / LAND (coophold::LoneChangeRides). It then went into the Arrange batch. op: the change's op (1 removed,
+   2 a count change, 3 a split off); fell: a count change that lowered the stack; takeOpen: a take of ours on that box is unanswered,
+   or answered yes and waiting for the writer's own change (the T-338 await row); same: the change names that take's item (its
+   record, or its cell). 1 = it rides: not booked unpaired, not journalled into the batch (the writer's answer to the take is its
+   only request), the box re-read after that answer. Not a removal, or no such take: 0 (the arm as before). */
+inline int TakeRemovalRides(int op, int fell, int takeOpen, int same)
+{
+    const int removal = (op == 1 || op == 3 || (op == 2 && fell != 0)) ? 1 : 0;
+    return (removal != 0 && takeOpen != 0 && same != 0) ? 1 : 0;
+}
+
+/* inventory-049 fourth pass: THE QUICK TRANSFER'S LINE BUDGET, one per kind of line: its first 20, then every 100th. The routine
+   "recorded" line has one counter and each failure kind (each refusal reason, not a job, put back, lost, escaped, rides) has its own.
+   Before, they all shared one, so twenty routine records silenced every refusal after them. n: that kind's count with this line. */
+inline int SayNth(long long n) { return (n <= 20 || (n % 100) == 0) ? 1 : 0; }
+
 }   /* namespace rcgive */

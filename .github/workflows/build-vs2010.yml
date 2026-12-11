@@ -1,0 +1,205 @@
+name: build-vs2010
+
+on:
+  push:
+    branches: [ci-vs2010]
+  workflow_dispatch:
+    inputs:
+      compile_only:
+        description: 'Compile only (stop before link, gates and tests) - the fast pre-check'
+        type: boolean
+        default: false
+
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache toolchain and Boost
+        id: cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            C:\tools\vc2010
+            reference\boost_1_60_0
+          key: vs2010-sdk71-boost160-v6
+
+      - name: Download and extract Windows SDK 7.1 (VS2010 compiler)
+        if: steps.cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $iso = 'sdk71.iso'
+          if (!(Test-Path $iso)) {
+            curl.exe -L --fail --retry 3 -o $iso 'http://download.microsoft.com/download/F/1/0/F10113F5-B750-4969-A255-274341AC6BCE/GRMSDKX_EN_DVD.iso'
+            if ($LASTEXITCODE -ne 0) { throw "SDK download failed: $LASTEXITCODE" }
+          }
+          & 'C:\Program Files\7-Zip\7z.exe' x $iso -osdk71 -y | Out-Null
+          New-Item -ItemType Directory -Force 'C:\tools\vc2010\extract' | Out-Null
+          $msis = Get-ChildItem 'sdk71\Setup' -Recurse -Filter *.msi
+          foreach ($m in $msis) {
+            $target = "C:\tools\vc2010\extract\$($m.BaseName)"
+            New-Item -ItemType Directory -Force $target | Out-Null
+            $p = Start-Process msiexec.exe -ArgumentList "/a `"$($m.FullName)`" /qn TARGETDIR=`"$target`" ADDLOCAL=ALL" -Wait -PassThru
+            Write-Host "$($m.Name) exit $($p.ExitCode)"
+          }
+
+      - name: Download and extract VS2010 Express C++ headers
+        if: steps.cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $iso = 'vs2010express.iso'
+          if (!(Test-Path $iso)) {
+            curl.exe -L --fail --retry 3 -o $iso 'https://archive.org/download/visual_studio_2010_express/en_visual_studio_2010_vc_express_x86_dvd_75fbb2e1.iso'
+            if ($LASTEXITCODE -ne 0) { throw "VS2010 Express ISO download failed: $LASTEXITCODE" }
+          }
+          & 'C:\Program Files\7-Zip\7z.exe' x $iso -ovs2010express 'Ixpvc.exe' -y | Out-Null
+          & 'C:\Program Files\7-Zip\7z.exe' x 'vs2010express\Ixpvc.exe' -ovs2010express\x -y | Out-Null
+          $target = 'C:\tools\vc2010\extract\vcexpress'
+          New-Item -ItemType Directory -Force $target | Out-Null
+          $p = Start-Process msiexec.exe -ArgumentList "/a `"vs2010express\x\vs_setup.msi`" /qn TARGETDIR=`"$target`" ADDLOCAL=ALL" -Wait -PassThru
+          Write-Host "vs_setup.msi exit $($p.ExitCode)"
+          if ($p.ExitCode -ne 0) { throw "vs_setup.msi admin install failed: $($p.ExitCode)" }
+      - name: Locate the VS2010 toolchain
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $cl = Get-ChildItem 'C:\tools\vc2010\extract' -Recurse -Filter cl.exe |
+            Where-Object { $_.FullName -match '\\bin\\amd64\\cl\.exe$' } | Select-Object -First 1
+          if (!$cl) { $cl = Get-ChildItem 'C:\tools\vc2010\extract' -Recurse -Filter cl.exe | Select-Object -First 1 }
+          if (!$cl) { throw 'VS2010 cl.exe not found in the extracted MSIs' }
+          $vcRoot = $cl.Directory.Parent.Parent.FullName
+          # SDK 7.1 headers are flat in Include (no um/ subfolder).
+          # Prefer the SDK 7.1 payload; Express also ships a partial v7.0A SDK without Lib\x64.
+          $win = Get-ChildItem 'C:\tools\vc2010\extract' -Recurse -Filter windows.h |
+            Where-Object { $_.Directory.Name -eq 'Include' -and $_.FullName -match '\\WinSDKBuild_amd64\\' } |
+            Select-Object -First 1
+          if (!$win) {
+            $win = Get-ChildItem 'C:\tools\vc2010\extract' -Recurse -Filter windows.h |
+              Where-Object { $_.Directory.Name -eq 'Include' } | Select-Object -First 1
+          }
+          if (!$win) { throw 'SDK Include\Windows.h not found' }
+          $sdkRoot = $win.Directory.Parent.FullName
+          Write-Host "VC=$vcRoot"
+          Write-Host "SDK=$sdkRoot"
+          Write-Host "WIN=$($win.FullName)"
+          New-Item -ItemType Directory -Force C:\tools\vc2010 | Out-Null
+          if (!(Test-Path 'C:\tools\vc2010\VC\bin\amd64\cl.exe')) {
+            if (Test-Path 'C:\tools\vc2010\VC') { cmd /c rmdir 'C:\tools\vc2010\VC' }
+            cmd /c mklink /J 'C:\tools\vc2010\VC' "$vcRoot" | Out-Null
+          }
+          if (!(Test-Path 'C:\tools\vc2010\SDK\Include\Windows.h')) {
+            if (Test-Path 'C:\tools\vc2010\SDK') {
+              $it = Get-Item 'C:\tools\vc2010\SDK' -Force
+              if ($it.Attributes -band [IO.FileAttributes]::ReparsePoint) { cmd /c rmdir 'C:\tools\vc2010\SDK' }
+              else { Remove-Item 'C:\tools\vc2010\SDK' -Recurse -Force }
+            }
+            cmd /c mklink /J 'C:\tools\vc2010\SDK' "$sdkRoot" | Out-Null
+          }
+          if (!(Test-Path 'C:\tools\vc2010\VC\bin\amd64\cl.exe')) { throw 'junction VC failed' }
+          if (!(Test-Path 'C:\tools\vc2010\SDK\Include\Windows.h')) { throw 'junction SDK failed' }
+          if (!(Test-Path 'C:\tools\vc2010\SDK\Lib\x64')) { throw 'SDK Lib\x64 missing' }
+          # The VS2010 tools need the VS2010 CRT, which the SDK normally puts in System32.
+          foreach ($dll in @('msvcr100.dll','msvcp100.dll')) {
+            $found = Get-ChildItem 'C:\tools\vc2010\extract\vc_stdamd64' -Recurse -Filter $dll | Select-Object -First 1
+            if ($found) {
+              $dst = 'C:\tools\vc2010\VC\bin\amd64\' + $dll
+              # The VC directory is a junction into the extraction, so the source can BE the destination;
+              # PowerShell reports that as 'Cannot overwrite the item ... with itself'. A self-copy is a no-op.
+              try {
+                Copy-Item $found.FullName $dst -Force
+                Write-Host "copied $dll from $($found.FullName)"
+              } catch {
+                Write-Host "kept $dll in place (same file through the VC junction)"
+              }
+              } else { Write-Host "WARNING: $dll not found in the SDK extraction" }
+          }
+          # The Windows SDK ships the compiler but not the C++ standard library headers/libs.
+          # They come from the VS2010 Express C++ payload, extracted above.
+          $cstddef = Get-ChildItem 'C:\tools\vc2010\extract\vcexpress' -Recurse -Filter cstddef |
+            Where-Object { $_.Directory.Name -eq 'include' } | Select-Object -First 1
+          if (!$cstddef) { throw 'VS2010 Express C++ include\cstddef not found' }
+          $expInc = $cstddef.Directory.FullName
+          $expVc = Split-Path $expInc -Parent
+          New-Item -ItemType Directory -Force 'C:\tools\vc2010\VC\include' | Out-Null
+          Copy-Item (Join-Path $expInc '*') 'C:\tools\vc2010\VC\include' -Recurse -Force
+          if (Test-Path (Join-Path $expVc 'lib\amd64')) {
+            New-Item -ItemType Directory -Force 'C:\tools\vc2010\VC\lib\amd64' | Out-Null
+            Copy-Item (Join-Path $expVc 'lib\amd64\*') 'C:\tools\vc2010\VC\lib\amd64' -Force
+          }
+          Write-Host "headers copied from $expInc"
+          # Use the Express VC as the whole toolchain when it has the x64 compiler:
+          # the SDK's cl.exe expects c1xx.dll, which only the full VC payload ships.
+          if (Test-Path (Join-Path $expVc 'bin\amd64\cl.exe')) {
+            cmd /c rmdir 'C:\tools\vc2010\VC'
+            cmd /c mklink /J 'C:\tools\vc2010\VC' "$expVc" | Out-Null
+            Write-Host "VC -> $expVc"
+          }
+          if (!(Test-Path 'C:\tools\vc2010\VC\bin\amd64\c1xx.dll')) { throw 'c1xx.dll missing after VC switch' }
+
+      - name: Download Boost 1.60 headers
+        if: steps.cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (!(Test-Path 'reference\boost_1_60_0\boost')) {
+            curl.exe -L --fail --retry 3 -o boost.zip 'https://archives.boost.io/release/1.60.0/source/boost_1_60_0.zip'
+            if ($LASTEXITCODE -ne 0) { throw "Boost download failed: $LASTEXITCODE" }
+            Expand-Archive -Path boost.zip -DestinationPath reference -Force
+          }
+
+      - name: Build Boost.Thread and its dependencies with VS2010
+        shell: cmd
+        run: |
+          cd reference\boost_1_60_0
+          call ..\..\tools\vc2010-env.bat
+          set VCINSTALLDIR=%VC2010%\VC
+          if not exist b2.exe call bootstrap.bat vc10
+          if errorlevel 1 exit /b 1
+          > project-config.jam echo import option ;
+          >> project-config.jam echo using msvc : 10.0 : "C:\tools\vc2010\VC\bin\amd64\cl.exe" ;
+          >> project-config.jam echo option.set keep-going : false ;
+          if not exist stage\lib\libboost_thread-vc100-mt-1_60.lib (
+            b2 toolset=msvc-10.0 -j2 --with-thread --with-system --with-chrono --with-date_time --with-atomic link=static runtime-link=shared threading=multi address-model=64 variant=release --stagedir=stage
+            if errorlevel 1 exit /b 1
+          )
+
+      - name: Make a stub MyGUIEngine_x64.dll for the import gate
+        shell: cmd
+        run: |
+          call tools\vc2010-env.bat
+          @echo on
+          if not exist "C:\Program Files (x86)\Steam\steamapps\common\Kenshi" mkdir "C:\Program Files (x86)\Steam\steamapps\common\Kenshi"
+          echo extern "C" int __cdecl sw_dummy(void) { return 0; } > sw_dummy.cpp
+          cl /nologo /c sw_dummy.cpp /Fosw_dummy.obj
+          if errorlevel 1 exit /b 1
+          python -c "import re,sys; src=open(r'src\coop-plugin\third_party\ogre-mygui\lib\MyGUIEngine_x64.def',errors='replace').read().splitlines(); names=[m.group(1) for ln in src for m in [re.match(r'\s+([^\s;]+)',ln)] if m]; open('stub.def','w').write('LIBRARY MyGUIEngine_x64.dll\nEXPORTS\n'+'\n'.join(n+'=sw_dummy' for n in names)+'\n'); print('stub exports:',len(names))"
+          if errorlevel 1 exit /b 1
+          link /nologo /DLL /NOENTRY /MACHINE:X64 /DEF:stub.def /OUT:"C:\Program Files (x86)\Steam\steamapps\common\Kenshi\MyGUIEngine_x64.dll" sw_dummy.obj
+          if errorlevel 1 exit /b 1
+          dumpbin /nologo /exports "C:\Program Files (x86)\Steam\steamapps\common\Kenshi\MyGUIEngine_x64.dll" | findstr /c:"Window" /c:"EditBox" /c:"TextBox" /c:"InputManager" /c:"UString"
+          if errorlevel 1 exit /b 1
+
+      - name: Build
+        shell: cmd
+        run: |
+          if not exist build mkdir build
+          set SW_SKIP_SIGPROOF=1
+          if "${{ inputs.compile_only }}"=="true" set SW_COMPILE_ONLY=1
+          set COOP_BOOST=%GITHUB_WORKSPACE%\reference\boost_1_60_0
+          call src\coop-plugin\build.bat
+          if errorlevel 1 exit /b 1
+
+      - name: Upload DLLs
+        if: ${{ !inputs.compile_only }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: shared-wastelands-inventory-046
+          path: |
+            src/coop-plugin/SharedWastelands.dll
+            src/coop-plugin/SharedWastelands.map
+            src/kenshi-loader/SharedWastelandsLoader.dll
+          if-no-files-found: error

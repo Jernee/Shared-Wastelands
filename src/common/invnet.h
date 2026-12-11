@@ -292,67 +292,150 @@ inline int ConsumePartial(const int* qty, int n, int need, int* after)
     return -1;
 }
 
-/* A hand-back answered with contents: the holder's rows go in and the moves this game made on the box while the hand-back
-   waited are laid on top, never erased. Per item record (sid) the local difference is its count now less its count in the
-   baseline saved when the hand-back asked.
-   - more now: this game's rows of the record that the baseline has not at that cell go in first (each at its own cell, up to the
-     difference); what is left grows a holder row of the record; with none, this game's other rows of the record are used.
-   - fewer now: taken from the holder's rows of the record, last rows first, never below zero (a record the holder has not is
-     simply not there to take).
-   out, in laying order: the holder's rows (from 0, index into holder) with their counts first - one layout, so they fit together;
-   a holder row taken to zero is left out - then this game's rows (from 1, index into now), each laid at its own cell or, when that
-   is taken, a free one (HandbackLayout). 1 = there was a local difference, 0 = none (out is the holder's rows as they are). */
+/* A hand-back answered with contents: the holder's rows fill in around this game's box, never over it.
+   0.4.6 fix (base storage desync): the merge used to count only per record (sid) and lay the holder's rows at the holder's cells
+   first, with nothing of this game's laid unless a record's count had changed. An Arrange moves cells and no count, so the holder's
+   rows went in as they were and the old layout came back; an item put in before the baseline was read had no count change either and
+   was swapped out (the item vanished). Now each record's COUNT is decided first (HandbackMerge: the safety net's baseline;
+   HandbackMergeHeld: the moves held during the wait), and the rows are built by HandbackRows:
+   - this game's rows go in first, each at its own cell, up to the record's count (a lower count trims this game's last rows);
+   - a record's count above what this game has grows this game's first row of it (no second row of the same record because only its
+     cells differ), never by more than the holder has of it;
+   - a record this game has no row of comes from the holder's rows, first rows first, up to the count - laid at the holder's cell
+     when it is free, else at a free one (HandbackLayout, with this game's rows as the fixed set).
+   out, in laying order: this game's rows (from 1, index into now), then the holder's (from 0, index into holder), each with its count.
+   1 = the merged box differs from the holder's rows; 0 = it is the holder's rows as they are (out is those rows, from 0). */
 struct MergeRow { int from; size_t index; int qty; };
+/* one row as the merged box would hold it: (section, x, y, record, count), for the "is it the holder's box" compare */
+struct MergeKey { std::string section; int x, y; std::string sid; int qty; };
+inline bool MergeKeyLess(const MergeKey& a, const MergeKey& b)
+{
+    const int c = SlotCmp(a.section, a.x, a.y, b.section, b.x, b.y);
+    if (c != 0) return c < 0;
+    if (a.sid != b.sid) return a.sid < b.sid;
+    return a.qty < b.qty;
+}
+inline MergeKey MergeKeyOf(const Slot& s, int qty)
+{
+    MergeKey k; k.section = s.section; k.x = s.x; k.y = s.y; k.sid = s.sid; k.qty = qty;
+    return k;
+}
+inline int HandbackRows(const std::vector<Slot>& holder, const std::vector<Slot>& now, const std::map<std::string, long long>& target,
+                        std::vector<MergeRow>* out)
+{
+    out->clear();
+    std::map<std::string, long long> left(target), hsum;
+    for (size_t i = 0; i < holder.size(); ++i) hsum[holder[i].sid] += holder[i].qty;
+    std::map<std::string, size_t> firstOurs;   /* record -> its first row in out */
+    for (size_t j = 0; j < now.size(); ++j)
+    {
+        if (now[j].qty <= 0) continue;
+        long long& l = left[now[j].sid];
+        if (l <= 0) continue;
+        const int g = (l < (long long)now[j].qty) ? (int)l : now[j].qty;
+        MergeRow r; r.from = 1; r.index = j; r.qty = g;
+        if (firstOurs.find(now[j].sid) == firstOurs.end()) firstOurs[now[j].sid] = out->size();
+        out->push_back(r); l -= g;
+    }
+    for (std::map<std::string, size_t>::const_iterator f = firstOurs.begin(); f != firstOurs.end(); ++f)
+    {   /* the holder has more of a record this game has: this game's first row of it grows, by no more than the holder has */
+        long long& l = left[f->first];
+        if (l <= 0) continue;
+        const long long cap = hsum[f->first];
+        const long long g = (l < cap) ? l : cap;
+        if (g > 0) (*out)[f->second].qty += (int)g;
+        l = 0;
+    }
+    for (size_t i = 0; i < holder.size(); ++i)
+    {
+        if (holder[i].qty <= 0 || firstOurs.find(holder[i].sid) != firstOurs.end()) continue;
+        long long& l = left[holder[i].sid];
+        if (l <= 0) continue;
+        const int g = (l < (long long)holder[i].qty) ? (int)l : holder[i].qty;
+        MergeRow r; r.from = 0; r.index = i; r.qty = g;
+        out->push_back(r); l -= g;
+    }
+    std::vector<MergeKey> mk, hk;
+    for (size_t r = 0; r < out->size(); ++r)
+    {
+        const MergeRow& m = (*out)[r];
+        mk.push_back(MergeKeyOf((m.from == 1) ? now[m.index] : holder[m.index], m.qty));
+    }
+    for (size_t i = 0; i < holder.size(); ++i)
+        if (holder[i].qty > 0) hk.push_back(MergeKeyOf(holder[i], holder[i].qty));
+    std::sort(mk.begin(), mk.end(), MergeKeyLess);
+    std::sort(hk.begin(), hk.end(), MergeKeyLess);
+    int same = (mk.size() == hk.size()) ? 1 : 0;
+    for (size_t r = 0; same != 0 && r < mk.size(); ++r)
+        if (SlotCmp(mk[r].section, mk[r].x, mk[r].y, hk[r].section, hk[r].x, hk[r].y) != 0 || mk[r].sid != hk[r].sid || mk[r].qty != hk[r].qty)
+            same = 0;
+    if (same == 0) return 1;
+    out->clear();
+    for (size_t i = 0; i < holder.size(); ++i)
+        if (holder[i].qty > 0) { MergeRow r; r.from = 0; r.index = i; r.qty = holder[i].qty; out->push_back(r); }
+    return 0;
+}
+/* A TRUSTED baseline - the safety net's last-announced contents, which the other games have too (a baseline that was already there
+   when the hand-back asked; InvNetHoldBase keeps it). Per record, the holder's count plus this game's change since it (now less base),
+   never below zero; the rows by HandbackRows. */
 inline int HandbackMerge(const std::vector<Slot>& holder, const std::vector<Slot>& base, const std::vector<Slot>& now,
                          std::vector<MergeRow>* out)
 {
+    std::map<std::string, long long> target;
+    for (size_t i = 0; i < holder.size(); ++i) target[holder[i].sid] += holder[i].qty;
+    for (size_t j = 0; j < now.size(); ++j) target[now[j].sid] += now[j].qty;
+    for (size_t i = 0; i < base.size(); ++i) target[base[i].sid] -= base[i].qty;
+    for (std::map<std::string, long long>::iterator t = target.begin(); t != target.end(); ++t)
+        if (t->second < 0) t->second = 0;
+    return HandbackRows(holder, now, target, out);
+}
+/* A move this game made on a box while its hand-back waited (the drain's held arm, InvNetHoldMove), as the ring held it, with the
+   item's record read where the move itself carried none (a remove or a count change reads no fields). */
+struct HeldMove
+{
+    int op;
+    std::string section; int x, y;
+    std::string sid;
+    int qty, qtyBefore;    /* the message's quantity; op 2: the stack's count before it (0 = not read) */
+    HeldMove() : op(0), x(0), y(0), qty(0), qtyBefore(0) {}
+};
+/* the units of one held move, signed (put in > 0, taken out < 0). 1 = known; 0 = not (no record, no count, op 2 with no count
+   before) - the caller does not merge over a box it cannot count. */
+inline int HeldUnits(const HeldMove& m, long long* units)
+{
+    *units = 0;
+    if (m.op == kOpCharges) return 1;
+    if (m.sid.empty()) return 0;
+    if (m.op == kOpAdd) { *units = (m.qty > 0) ? m.qty : 1; return 1; }
+    if (m.op == kOpRemove || m.op == kOpSplit) { if (m.qty <= 0) return 0; *units = -(long long)m.qty; return 1; }
+    if (m.op == kOpQty) { if (m.qtyBefore <= 0 || m.qty < 0) return 0; *units = (long long)m.qty - m.qtyBefore; return 1; }
+    return 0;
+}
+/* A FRESH baseline - read from the live box when the hand-back began (InvNetHoldBase), so it may already hold a move of this game's
+   or already lack one (the move's ring ticket says nothing reliable about which). It is not used for counting: per record, the
+   holder's count plus the units of every move this game held during the wait, never below zero; the rows by HandbackRows.
+   - an item put in (held op 0) stays, whether or not the baseline read it;
+   - an item taken out (a workbench take: held op 1 / 3, or op 2 down) is taken from the holder's count, so the holder's row of it
+     is not laid back as a second copy beside the one the taker now carries;
+   - an Arrange (no count change) keeps this game's cells;
+   - a row this game's copy has and the holder's has not, with no move of this game's behind it, is the holder's removal while this
+     game was away (a stale copy): it goes, as it did before this fix.
+   -1 = a held move could not be counted (nothing is merged; the caller keeps this game's box). */
+inline int HandbackMergeHeld(const std::vector<Slot>& holder, const std::vector<Slot>& now, const std::vector<HeldMove>& held,
+                             std::vector<MergeRow>* out)
+{
     out->clear();
-    std::map<std::string, long long> delta;
-    for (size_t j = 0; j < now.size(); ++j) delta[now[j].sid] += now[j].qty;
-    for (size_t i = 0; i < base.size(); ++i) delta[base[i].sid] -= base[i].qty;
-    std::vector<int> hq(holder.size());
-    for (size_t i = 0; i < holder.size(); ++i) hq[i] = holder[i].qty;
-    std::vector<MergeRow> adds;
-    int changed = 0;
-    for (std::map<std::string, long long>::const_iterator d = delta.begin(); d != delta.end(); ++d)
+    std::map<std::string, long long> target;
+    for (size_t i = 0; i < holder.size(); ++i) target[holder[i].sid] += holder[i].qty;
+    for (size_t k = 0; k < held.size(); ++k)
     {
-        if (d->second == 0) continue;
-        changed = 1;
-        if (d->second < 0)
-        {
-            long long take = -d->second;
-            for (size_t k = holder.size(); k > 0 && take > 0; --k)
-            {
-                const size_t i = k - 1;
-                if (holder[i].sid != d->first || hq[i] <= 0) continue;
-                const int t = (take < (long long)hq[i]) ? (int)take : hq[i];
-                hq[i] -= t; take -= t;
-            }
-            continue;
-        }
-        long long give = d->second;
-        for (int pass = 0; pass < 2 && give > 0; ++pass)
-        {
-            for (size_t j = 0; j < now.size() && give > 0; ++j)
-            {
-                if (now[j].sid != d->first || now[j].qty <= 0) continue;
-                int inBase = 0;
-                for (size_t i = 0; i < base.size(); ++i)
-                    if (base[i].sid == now[j].sid && base[i].section == now[j].section && base[i].x == now[j].x && base[i].y == now[j].y) { inBase = 1; break; }
-                if ((pass == 0) != (inBase == 0)) continue;   /* the first pass takes rows new since the ask, the second the others */
-                const int g = (give < (long long)now[j].qty) ? (int)give : now[j].qty;
-                MergeRow r; r.from = 1; r.index = j; r.qty = g;
-                adds.push_back(r); give -= g;
-            }
-            if (pass == 0)
-                for (size_t i = 0; i < holder.size() && give > 0; ++i)
-                    if (holder[i].sid == d->first && hq[i] > 0) { hq[i] += (int)give; give = 0; }
-        }
+        long long u = 0;
+        if (HeldUnits(held[k], &u) == 0) return -1;
+        if (u != 0) target[held[k].sid] += u;
     }
-    for (size_t i = 0; i < holder.size(); ++i)
-        if (hq[i] > 0) { MergeRow r; r.from = 0; r.index = i; r.qty = hq[i]; out->push_back(r); }
-    out->insert(out->end(), adds.begin(), adds.end());
-    return changed;
+    for (std::map<std::string, long long>::iterator t = target.begin(); t != target.end(); ++t)
+        if (t->second < 0) t->second = 0;
+    return HandbackRows(holder, now, target, out);
 }
 
 /* A move this game made on a box before it saved the box's baseline for a hand-back is already in that baseline; it is taken back
@@ -457,6 +540,278 @@ inline int HandbackLayout(const std::vector<LaySec>& secs, const std::vector<Lay
         LayMark(&grid[(size_t)s], sc.w, fx, fy, o.w, o.h);
     }
     return 1;
+}
+
+/* inventory-048 (Arrange in another player's box snaps back): AN IN-BOX REARRANGEMENT BY A GAME THAT DOES NOT WRITE THE BOX. Kenshi's
+   Arrange, a stack merge or split inside the box, a one-tick drag from cell to cell: removes, adds and count changes inside one box,
+   none of them through the cursor. Only part of it reaches the writer (a HOLD + LAND per one-tick move; a lone change has no request
+   form), so the writer's answer has the old cells, and an ordinary answer went in as a plain swap: the layout came back. These moves
+   are journalled per box (HeldMove: section, cell, record, units) and the answer is merged over them:
+   - a record one of the moves touched keeps this game's rows at this game's cells;
+   - every count is the HOLDER's (a rearrangement changes no count, and this game does not write the box): this game's rows of a
+     touched record are trimmed or grown to the holder's units (HandbackRows), never a second copy of a record that only changed cell;
+   - a record no move touched is the holder's rows, as a plain swap lays them (the layout moves one only off a cell this game holds);
+   - a move whose record could not be named touches nothing (that record is the holder's).
+   1 = the merged box differs from the holder's rows; 0 = it is the holder's rows as they are (nothing touched, or the holder already
+   has this game's cells). out as HandbackRows (from 1 = index into now, from 0 = index into holder). */
+inline int ArrangeMerge(const std::vector<Slot>& holder, const std::vector<Slot>& now, const std::vector<HeldMove>& moves,
+                        std::vector<MergeRow>* out, int* touchedRecords = 0)
+{
+    std::map<std::string, int> touched;
+    for (size_t k = 0; k < moves.size(); ++k)
+        if (!moves[k].sid.empty() && moves[k].op != kOpCharges) touched[moves[k].sid] = 1;
+    if (touchedRecords != 0) *touchedRecords = (int)touched.size();
+    std::map<std::string, long long> target;   /* the holder's count of every record */
+    for (size_t i = 0; i < holder.size(); ++i) target[holder[i].sid] += holder[i].qty;
+    std::vector<Slot> ours(now);   /* same rows, same indexes: an untouched record's rows count 0, so HandbackRows lays the holder's */
+    for (size_t j = 0; j < ours.size(); ++j)
+        if (touched.find(ours[j].sid) == touched.end()) ours[j].qty = 0;
+    return HandbackRows(holder, ours, target, out);
+}
+/* the records whose journalled units do not sum to zero (or cannot be counted): not a pure rearrangement - units put in from or taken
+   to a character (a Shift+Right-Click). They are named in the log; ArrangeMerge still lays the holder's count of them. */
+inline int ArrangeUnitsOff(const std::vector<HeldMove>& moves)
+{
+    std::map<std::string, long long> net;
+    std::map<std::string, int> bad;
+    for (size_t k = 0; k < moves.size(); ++k)
+    {
+        if (moves[k].sid.empty() || moves[k].op == kOpCharges) continue;
+        long long u = 0;
+        if (HeldUnits(moves[k], &u) == 0) bad[moves[k].sid] = 1; else net[moves[k].sid] += u;
+    }
+    int off = 0;
+    for (std::map<std::string, long long>::const_iterator n = net.begin(); n != net.end(); ++n)
+        if (n->second != 0 || bad.find(n->first) != bad.end()) ++off;
+    for (std::map<std::string, int>::const_iterator b = bad.begin(); b != bad.end(); ++b)
+        if (net.find(b->first) == net.end()) ++off;
+    return off;
+}
+/* the journal of a box stands for an answer while it has moves and is not over its cap, and
+   - a move of it is sent to the writer and not answered yet (pending): the writer's answers until then may still carry the old cells;
+   - or a move of it could not be sent (unsent: no request form, or the batch did not go) and its last move is younger than keepMs
+     (wrap-safe ticks): the answers that race it (the re-ask the drop queues, the window's own ask) come inside it.
+   Every move sent and answered exact, nothing unsent: the writer's box IS this layout - the journal ends (0), and every later answer
+   goes in as it is (it carries this game's cells). */
+inline int ArrangeLive(int moves, int over, int pending, int unsent, unsigned int lastAt, unsigned int now, unsigned int keepMs)
+{
+    if (moves <= 0 || over != 0) return 0;
+    if (pending > 0) return 1;
+    if (unsent <= 0) return 0;
+    return ((unsigned int)(now - lastAt) < keepMs) ? 1 : 0;
+}
+/* a move the writer refused, or landed off this game's cell (where != exact): its record is the writer's from now on - every journalled
+   move naming it leaves the journal, so ArrangeMerge lays the holder's rows of it. The moves removed. */
+inline int ArrangeDropRecord(std::vector<HeldMove>* moves, const std::string& sid)
+{
+    if (sid.empty()) return 0;
+    int dropped = 0;
+    std::vector<HeldMove> keep;
+    for (size_t k = 0; k < moves->size(); ++k) { if ((*moves)[k].sid == sid) ++dropped; else keep.push_back((*moves)[k]); }
+    if (dropped != 0) moves->swap(keep);
+    return dropped;
+}
+
+/* inventory-048 (second pass): THE ARRANGEMENT GOES TO THE WRITER, as the P105 requests a drag already makes - a HOLD of the item at
+   its old cell, then a LAND at its new one, inside the same box - never as a publication (only the writer writes the box). One
+   drain's in-box changes of one box, in ring order, each with the object it rang on (obj: compared only, never read; 0 = unknown, a
+   change on its own). Per object: its first remove (where it was) and its last add (where it is), when those are its first and last
+   moves. The moves the writer can be asked:
+   - a MOVED object (first a remove, last an add - a one-tick move, however often it went round): its old cell to its new one;
+   - a STACK MERGE: a GONE object (only removed) and a count rise on an object still here at the end, onto that stack's last cell,
+     how merged - the gone one's record unnamed (a remove reads no fields) or the same, its count the rise, or 0 (drained first);
+   - a GONE object and a NEW one (only added) of the same record and count (a re-add of another object): old cell to new cell;
+   - a move that ends where it began sends nothing (covered).
+   Anything else (a split, a count fall, a lone add or remove - units in from or out to a character, a change whose record is not
+   named) has no request form: counted in *unsent, and left to the journal as before.
+   out: every placement, then every merge (a merge's target stack may itself be placed by the batch). The caller sends every HOLD
+   before any LAND, so a cell another moved item leaves is empty on the writer by the time a LAND names it. Returns out->size(). */
+const int kArrSendPlace = 0, kArrSendMerge = 1;
+struct ArrangeOp
+{
+    int op;
+    std::string section; int x, y;
+    std::string sid;
+    int qty, qtyBefore;
+    unsigned long long obj;
+    ArrangeOp() : op(0), x(0), y(0), qty(0), qtyBefore(0), obj(0) {}
+};
+struct ArrangeSend
+{
+    int from;              /* the op the HOLD names: the item's old cell */
+    int to;                /* the op that names the LAND's record: the add, or the count rise of a merge */
+    int how;               /* kArrSendPlace / kArrSendMerge */
+    std::string sid;       /* the record */
+    std::string toSection; int toX, toY;
+    int units;             /* a placement: the units the WRITER has at the old cell (before any change of this drain); a merge: the rise */
+    int fall;              /* a merge: the count change that drained the gone stack to 0 before its remove rang (covered with it); -1 none */
+    ArrangeSend() : from(-1), to(-1), how(0), toX(0), toY(0), units(0), fall(-1) {}
+};
+inline int ArrangeSameCell(const ArrangeOp& a, const ArrangeOp& b) { return (a.section == b.section && a.x == b.x && a.y == b.y) ? 1 : 0; }
+/* third pass: the units the WRITER holds of object group g at its old cell (origin a) - none of this drain's changes are on the writer
+   yet, so a count change of it before it left (a merge rising onto it, sent as its own merge) is not in them: the first such change's
+   count before, else the remove's count, else the add's (b). */
+inline int ArrangeWriterUnits(const std::vector<ArrangeOp>& ops, const std::vector<int>& grp, int g, int a, int b)
+{
+    for (int i = 0; i < a; ++i)
+        if (grp[(size_t)i] == g && ops[(size_t)i].op == kOpQty && ops[(size_t)i].qtyBefore > 0) return ops[(size_t)i].qtyBefore;
+    if (ops[(size_t)a].qty > 0) return ops[(size_t)a].qty;
+    return (b >= 0) ? ops[(size_t)b].qty : 0;
+}
+/* third pass: the count change of gone object group g (origin a) that drained it to 0 before its remove rang (the engine empties the
+   stack it merges away, then removes it at count 0); -1 none. Only a fall to 0 just before the remove: a fall that leaves units is
+   units out to somewhere else, no request form. */
+inline int ArrangeDrainedBy(const std::vector<ArrangeOp>& ops, const std::vector<int>& grp, int g, int a)
+{
+    if (ops[(size_t)a].qty > 0) return -1;
+    for (int i = a - 1; i >= 0; --i)
+    {
+        if (grp[(size_t)i] != g) continue;
+        if (ops[(size_t)i].op == kOpQty && ops[(size_t)i].qty == 0 && ops[(size_t)i].qtyBefore > 0) return i;
+        if (ops[(size_t)i].op != kOpCharges) return -1;
+    }
+    return -1;
+}
+/* third pass: a merge's gone stack in the JOURNAL, its units counted once. Its remove takes off what left its cell (units, the rise it
+   fed) when it rang at count 0; a fall to 0 that drained it first (fallAt) is folded into that remove - its count change becomes 0 -
+   so the record's units sum as the merge's (before: a remove at 0 read as units unknown, or the fall and the remove both took them
+   off). removeAt / fallAt index moves, -1 none; a remove that has its count is left as it is. */
+inline void ArrangeMergeUnitsOnce(std::vector<HeldMove>* moves, int removeAt, int fallAt, int units)
+{
+    if (removeAt < 0 || (size_t)removeAt >= moves->size() || units <= 0) return;
+    HeldMove& r = (*moves)[(size_t)removeAt];
+    if (r.op != kOpRemove || r.qty > 0) return;
+    r.qty = units;
+    if (fallAt >= 0 && (size_t)fallAt < moves->size())
+    {
+        HeldMove& f = (*moves)[(size_t)fallAt];
+        if (f.op == kOpQty && f.qty == 0 && f.qtyBefore > 0) f.qty = f.qtyBefore;
+    }
+}
+/* every add / remove of object group g is covered (sent, or a move that ends where it began) */
+inline void ArrangeCover(const std::vector<ArrangeOp>& ops, const std::vector<int>& grp, int g, std::vector<int>* covered)
+{
+    for (size_t i = 0; i < ops.size(); ++i)
+        if (grp[i] == g && (ops[i].op == kOpAdd || ops[i].op == kOpRemove)) (*covered)[i] = 1;
+}
+inline int ArrangeSends(const std::vector<ArrangeOp>& ops, std::vector<ArrangeSend>* out, int* unsent)
+{
+    out->clear();
+    *unsent = 0;
+    const int n = (int)ops.size();
+    std::vector<int> grp((size_t)n, -1), covered((size_t)n, 0);
+    std::map<unsigned long long, int> byObj;
+    int groups = 0;
+    for (int i = 0; i < n; ++i)
+    {
+        if (ops[(size_t)i].obj != 0)
+        {
+            std::map<unsigned long long, int>::const_iterator f = byObj.find(ops[(size_t)i].obj);
+            if (f != byObj.end()) { grp[(size_t)i] = f->second; continue; }
+            byObj[ops[(size_t)i].obj] = groups;
+        }
+        grp[(size_t)i] = groups++;
+    }
+    std::vector<int> firstMv((size_t)groups, -1), lastMv((size_t)groups, -1), origin((size_t)groups, -1), last((size_t)groups, -1), usedG((size_t)groups, 0);
+    for (int i = 0; i < n; ++i)
+    {
+        const int o = ops[(size_t)i].op;
+        if (o != kOpAdd && o != kOpRemove) continue;
+        const size_t g = (size_t)grp[(size_t)i];
+        if (firstMv[g] < 0) firstMv[g] = i;
+        lastMv[g] = i;
+    }
+    for (int g = 0; g < groups; ++g)
+    {
+        if (firstMv[(size_t)g] >= 0 && ops[(size_t)firstMv[(size_t)g]].op == kOpRemove) origin[(size_t)g] = firstMv[(size_t)g];
+        if (lastMv[(size_t)g] >= 0 && ops[(size_t)lastMv[(size_t)g]].op == kOpAdd) last[(size_t)g] = lastMv[(size_t)g];
+    }
+    std::vector<ArrangeSend> places, merges;
+    /* 1. moved objects */
+    for (int g = 0; g < groups; ++g)
+    {
+        const int a = origin[(size_t)g], b = last[(size_t)g];
+        if (a < 0 || b < 0) continue;
+        const std::string& sid = !ops[(size_t)b].sid.empty() ? ops[(size_t)b].sid : ops[(size_t)a].sid;
+        if (ArrangeSameCell(ops[(size_t)a], ops[(size_t)b]) == 0 && sid.empty()) continue;   /* no record named: not sent */
+        usedG[(size_t)g] = 1;
+        ArrangeCover(ops, grp, g, &covered);
+        if (ArrangeSameCell(ops[(size_t)a], ops[(size_t)b]) != 0) continue;
+        ArrangeSend s;
+        s.from = a; s.to = b; s.how = kArrSendPlace; s.sid = sid;
+        s.toSection = ops[(size_t)b].section; s.toX = ops[(size_t)b].x; s.toY = ops[(size_t)b].y;
+        s.units = ArrangeWriterUnits(ops, grp, g, a, b);   /* third pass: not the add's count - a rise before it is its own merge */
+        places.push_back(s);
+    }
+    /* 2. stack merges: a count rise on an object here at the end, fed by a gone object - its exact count first (its remove's, or the
+       count a fall to 0 just before its remove took off it), then one of unknown count (a remove at 0 with no fall seen). A fall that
+       drained it is covered with it: its units are the merge's, counted once (the remove at 0 counts none). */
+    for (int pass = 0; pass < 2; ++pass)
+        for (int i = 0; i < n; ++i)
+        {
+            const ArrangeOp& q = ops[(size_t)i];
+            if (covered[(size_t)i] != 0 || q.op != kOpQty || q.qtyBefore <= 0 || q.qty <= q.qtyBefore) continue;
+            const int tg = grp[(size_t)i];
+            if (lastMv[(size_t)tg] >= 0 && last[(size_t)tg] < 0) continue;   /* the stack itself is gone at the end */
+            const int at = (last[(size_t)tg] >= 0) ? last[(size_t)tg] : i;   /* the stack's last cell */
+            const std::string& sid = !q.sid.empty() ? q.sid : ops[(size_t)at].sid;
+            if (sid.empty()) continue;
+            const int d = q.qty - q.qtyBefore;
+            for (int g = 0; g < groups; ++g)
+            {
+                const int a = origin[(size_t)g];
+                if (g == tg || usedG[(size_t)g] != 0 || a < 0 || last[(size_t)g] >= 0) continue;
+                const ArrangeOp& r = ops[(size_t)a];
+                if (!r.sid.empty() && r.sid != sid) continue;
+                const int fall = ArrangeDrainedBy(ops, grp, g, a);
+                const int u = (r.qty > 0) ? r.qty : (fall >= 0 ? ops[(size_t)fall].qtyBefore : 0);
+                if (pass == 0 ? (u != d) : (u != 0)) continue;
+                usedG[(size_t)g] = 1;
+                ArrangeCover(ops, grp, g, &covered);
+                if (fall >= 0) covered[(size_t)fall] = 1;
+                covered[(size_t)i] = 1;
+                ArrangeSend s;
+                s.from = a; s.to = i; s.how = kArrSendMerge; s.sid = sid; s.fall = fall;
+                s.toSection = ops[(size_t)at].section; s.toX = ops[(size_t)at].x; s.toY = ops[(size_t)at].y; s.units = d;
+                merges.push_back(s);
+                break;
+            }
+        }
+    /* 3. a gone object and a new one: the same record (or the gone one unnamed) and the same count */
+    for (int g = 0; g < groups; ++g)
+    {
+        const int a = origin[(size_t)g];
+        if (usedG[(size_t)g] != 0 || a < 0 || last[(size_t)g] >= 0) continue;
+        for (int h = 0; h < groups; ++h)
+        {
+            const int b = last[(size_t)h];
+            if (h == g || usedG[(size_t)h] != 0 || b < 0 || origin[(size_t)h] >= 0) continue;
+            if (ops[(size_t)b].sid.empty() || ops[(size_t)b].qty != ops[(size_t)a].qty) continue;
+            if (!ops[(size_t)a].sid.empty() && ops[(size_t)a].sid != ops[(size_t)b].sid) continue;
+            usedG[(size_t)g] = 1; usedG[(size_t)h] = 1;
+            ArrangeCover(ops, grp, g, &covered); ArrangeCover(ops, grp, h, &covered);
+            if (ArrangeSameCell(ops[(size_t)a], ops[(size_t)b]) == 0)
+            {
+                ArrangeSend s;
+                s.from = a; s.to = b; s.how = kArrSendPlace; s.sid = ops[(size_t)b].sid;
+                s.toSection = ops[(size_t)b].section; s.toX = ops[(size_t)b].x; s.toY = ops[(size_t)b].y; s.units = ops[(size_t)b].qty;
+                places.push_back(s);
+            }
+            break;
+        }
+    }
+    for (int i = 0; i < n; ++i)
+        if (covered[(size_t)i] == 0 && ops[(size_t)i].op != kOpCharges) ++*unsent;   /* a charges change moves nothing */
+    *out = places;
+    out->insert(out->end(), merges.begin(), merges.end());
+    return (int)out->size();
+}
+/* an ordinary answer (not a hand-back's, not the stored record's own apply, not a pull, no rows owed to the safety net - each has its
+   own merge or bookkeeping) is merged over the box's live journal. 1 = merge; 0 = the answer's road as before. */
+inline int ArrangeApplies(int handbackWaiting, int boxApplyMerge, int pullLive, int netOwed, int journalLive)
+{
+    if (handbackWaiting != 0 || boxApplyMerge != 0 || pullLive != 0 || netOwed != 0) return 0;
+    return (journalLive != 0) ? 1 : 0;
 }
 
 }   /* namespace coopinv */

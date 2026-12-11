@@ -2171,6 +2171,550 @@ void t_inv2b_direct_writes()
     if (coopinv::ConsumePartial(q1, 0, 2, &after) != -1) Fail("research: nothing fetched - nothing lowered");
     if (coopinv::ConsumePartial(q1, 1, 0, &after) != -1) Fail("research: need 0 - nothing lowered");
 }
+/* 0.4.6 fix (base storage desync): the hand-back merge keeps this game's box - an Arrange's cells, an item put in before the
+   baseline was read, an item taken out to a character - and the holder's answer only fills in around it. HandbackMerge: a trusted
+   baseline (the safety net's own); HandbackMergeHeld: a fresh one (read off the live box at the ask), counted by the held moves. */
+coopinv::HeldMove InvHeld(int op, const char* sec, int x, int y, const char* sid, int qty, int qtyBefore)
+{
+    coopinv::HeldMove m; m.op = op; m.section = sec; m.x = x; m.y = y; m.sid = sid; m.qty = qty; m.qtyBefore = qtyBefore;
+    return m;
+}
+int InvMergeRowsOf(const std::vector<coopinv::MergeRow>& out, const std::vector<coopinv::Slot>& h, const std::vector<coopinv::Slot>& n,
+                   const char* sid, long long* units)
+{
+    int rows = 0; *units = 0;
+    for (size_t r = 0; r < out.size(); ++r)
+    {
+        const coopinv::Slot& s = (out[r].from == 1) ? n[out[r].index] : h[out[r].index];
+        if (s.sid == sid) { ++rows; *units += out[r].qty; }
+    }
+    return rows;
+}
+void t_inv046_handback_merge()
+{
+    std::vector<coopinv::Slot> h, b, n;
+    std::vector<coopinv::HeldMove> held;
+    std::vector<coopinv::MergeRow> out;
+    long long u = 0;
+    {   /* 1. Arrange only: same counts, other cells - this game's cell stands, no snap back (trusted and fresh) */
+        h.clear(); b.clear(); n.clear(); held.clear();
+        h.push_back(InvSlot("main", 0, 0, "Dried Meat", 5, 1.0f));
+        b = h;
+        n.push_back(InvSlot("main", 1, 0, "Dried Meat", 5, 1.0f));
+        if (coopinv::HandbackMerge(h, b, n, &out) != 1 || out.size() != 1 || out[0].from != 1 || n[out[0].index].x != 1 || out[0].qty != 5)
+            Fail("arrange (trusted): the local cell must survive, not a plain swap of the holder's rows");
+        if (coopinv::HandbackMergeHeld(h, n, held, &out) != 1 || out.size() != 1 || out[0].from != 1 || n[out[0].index].x != 1 || out[0].qty != 5)
+            Fail("arrange (fresh): the local cell must survive, not a plain swap of the holder's rows");
+        /* an Arrange the drain rang as remove + add: the same */
+        held.push_back(InvHeld(coopinv::kOpRemove, "main", 0, 0, "Dried Meat", 5, 0));
+        held.push_back(InvHeld(coopinv::kOpAdd, "main", 1, 0, "Dried Meat", 5, 0));
+        if (coopinv::HandbackMergeHeld(h, n, held, &out) != 1 || out.size() != 1 || out[0].from != 1 || n[out[0].index].x != 1 || out[0].qty != 5)
+            Fail("arrange (fresh, rung as remove + add): the local cell must survive with the count unchanged");
+    }
+    {   /* 2. Add before the baseline: the holder has no pack, the fresh baseline already read it, the add was held - it stays */
+        h.clear(); b.clear(); n.clear(); held.clear();
+        h.push_back(InvSlot("main", 0, 0, "Dried Meat", 5, 1.0f));
+        b = h; b.push_back(InvSlot("main", 2, 0, "Pack", 1, 1.0f));
+        n = b;
+        held.push_back(InvHeld(coopinv::kOpAdd, "main", 2, 0, "Pack", 1, 0));
+        if (coopinv::HandbackMergeHeld(h, n, held, &out) != 1 || InvMergeRowsOf(out, h, n, "Pack", &u) != 1 || u != 1
+            || InvMergeRowsOf(out, h, n, "Dried Meat", &u) != 1 || u != 5)
+            Fail("add before baseline (fresh): the pack must survive and the meat must not be doubled");
+        /* the old reading of the same input: zero count difference, the holder's rows as they are - the bug */
+        if (coopinv::HandbackMerge(h, b, n, &out) != 0)
+            Fail("add before baseline: counted against the fresh baseline it reads as no difference (why the fresh merge exists)");
+        /* a stale copy: a row the holder has not, with no move of this game's behind it, is the holder's removal - it goes */
+        held.clear();
+        if (coopinv::HandbackMergeHeld(h, n, held, &out) != 0 || InvMergeRowsOf(out, h, n, "Pack", &u) != 0)
+            Fail("stale copy (fresh): a row with no held move behind it must not survive over the holder's answer");
+    }
+    {   /* 3. Add after the baseline (trusted): the pack survives */
+        h.clear(); b.clear(); n.clear(); held.clear();
+        h.push_back(InvSlot("main", 0, 0, "Dried Meat", 5, 1.0f));
+        b = h; n = h; n.push_back(InvSlot("main", 2, 0, "Pack", 1, 1.0f));
+        if (coopinv::HandbackMerge(h, b, n, &out) != 1 || InvMergeRowsOf(out, h, n, "Pack", &u) != 1 || u != 1)
+            Fail("add after baseline (trusted): the pack must survive");
+        held.push_back(InvHeld(coopinv::kOpAdd, "main", 2, 0, "Pack", 1, 0));
+        if (coopinv::HandbackMergeHeld(h, n, held, &out) != 1 || InvMergeRowsOf(out, h, n, "Pack", &u) != 1 || u != 1)
+            Fail("add after baseline (fresh): the pack must survive");
+    }
+    {   /* 4. Holder-only item: the kit this game lacks arrives, beside an Arrange that stands */
+        h.clear(); b.clear(); n.clear(); held.clear();
+        h.push_back(InvSlot("main", 0, 0, "Dried Meat", 5, 1.0f));
+        h.push_back(InvSlot("main", 1, 0, "First Aid Kit", 1, 40.0f));
+        b.push_back(InvSlot("main", 0, 0, "Dried Meat", 5, 1.0f));
+        n.push_back(InvSlot("main", 2, 0, "Dried Meat", 5, 1.0f));
+        if (coopinv::HandbackMerge(h, b, n, &out) != 1 || out.size() != 2 || out[0].from != 1 || out[1].from != 0 || out[1].index != 1 || out[1].qty != 1)
+            Fail("holder-only (trusted): the kit must arrive as a holder row");
+        if (coopinv::HandbackMergeHeld(h, n, held, &out) != 1 || out.size() != 2 || out[0].from != 1 || out[1].from != 0 || out[1].index != 1)
+            Fail("holder-only (fresh): the kit must arrive as a holder row");
+        /* nothing local differs: the holder's box as it is (a plain swap delivers the kit) */
+        n = b;
+        if (coopinv::HandbackMergeHeld(h, n, held, &out) != 0 || out.size() != 2 || out[1].from != 0 || out[1].qty != 1)
+            Fail("holder-only (fresh, nothing else local): the holder's rows as they are");
+    }
+    {   /* 5. Holder excess: holder x8, this game x5 - one stack of 8 at this game's cell */
+        h.clear(); b.clear(); n.clear(); held.clear();
+        h.push_back(InvSlot("main", 0, 0, "Dried Meat", 8, 1.0f));
+        b.push_back(InvSlot("main", 0, 0, "Dried Meat", 5, 1.0f));
+        n.push_back(InvSlot("main", 1, 0, "Dried Meat", 5, 1.0f));
+        if (coopinv::HandbackMerge(h, b, n, &out) != 1 || out.size() != 1 || out[0].from != 1 || out[0].qty != 8)
+            Fail("holder excess (trusted): the merged stack must hold 8, in one row");
+        if (coopinv::HandbackMergeHeld(h, n, held, &out) != 1 || out.size() != 1 || out[0].from != 1 || out[0].qty != 8)
+            Fail("holder excess (fresh): the merged stack must hold 8, in one row");
+        /* holder +3 while away, this game took 2 during the wait: 5 + 3 - 2 = 6 */
+        n.clear(); n.push_back(InvSlot("main", 0, 0, "Dried Meat", 3, 1.0f));
+        held.push_back(InvHeld(coopinv::kOpSplit, "main", 0, 0, "Dried Meat", 2, 0));
+        if (coopinv::HandbackMergeHeld(h, n, held, &out) != 1 || out.size() != 1 || out[0].qty != 6)
+            Fail("holder excess with a local take (fresh): the holder's 3 arrive and the 2 taken stay taken");
+    }
+    {   /* 6. Trusted local removal: baseline 5, now 3, holder 5 -> 3 */
+        h.clear(); b.clear(); n.clear(); held.clear();
+        h.push_back(InvSlot("main", 0, 0, "Dried Meat", 5, 1.0f));
+        b = h;
+        n.push_back(InvSlot("main", 0, 0, "Dried Meat", 3, 1.0f));
+        if (coopinv::HandbackMerge(h, b, n, &out) != 1 || out.size() != 1 || out[0].qty != 3)
+            Fail("trusted removal: 2 taken during the wait must stay taken");
+        held.push_back(InvHeld(coopinv::kOpQty, "main", 0, 0, "Dried Meat", 3, 5));
+        if (coopinv::HandbackMergeHeld(h, n, held, &out) != 1 || out.size() != 1 || out[0].qty != 3)
+            Fail("fresh removal: a held count drop 5 -> 3 must stay taken");
+    }
+    {   /* 7. Same record, other cells, same count: one row, never a second copy */
+        h.clear(); b.clear(); n.clear(); held.clear();
+        h.push_back(InvSlot("main", 0, 0, "Dried Meat", 3, 1.0f));
+        h.push_back(InvSlot("main", 1, 0, "Dried Meat", 2, 1.0f));
+        b = h;
+        n.push_back(InvSlot("main", 3, 1, "Dried Meat", 5, 1.0f));
+        if (coopinv::HandbackMerge(h, b, n, &out) != 1 || InvMergeRowsOf(out, h, n, "Dried Meat", &u) != 1 || u != 5 || out[0].from != 1)
+            Fail("same record, other cells (trusted): one row of 5, not this game's row and the holder's");
+        if (coopinv::HandbackMergeHeld(h, n, held, &out) != 1 || InvMergeRowsOf(out, h, n, "Dried Meat", &u) != 1 || u != 5 || out[0].from != 1)
+            Fail("same record, other cells (fresh): one row of 5, not this game's row and the holder's");
+    }
+    {   /* 8. Workbench take / dupe: the kit is in a character's inventory now; the holder's answer still has it */
+        h.clear(); b.clear(); n.clear(); held.clear();
+        h.push_back(InvSlot("main", 0, 0, "Dried Meat", 5, 1.0f));
+        h.push_back(InvSlot("main", 1, 0, "First Aid Kit", 1, 40.0f));
+        n.push_back(InvSlot("main", 0, 0, "Dried Meat", 5, 1.0f));
+        /* fresh: the take was already out of the box when the baseline was read (the baseline lacks the kit too) */
+        b = n;
+        held.push_back(InvHeld(coopinv::kOpRemove, "main", 1, 0, "First Aid Kit", 1, 0));
+        if (coopinv::HandbackMergeHeld(h, n, held, &out) != 1 || InvMergeRowsOf(out, h, n, "First Aid Kit", &u) != 0
+            || InvMergeRowsOf(out, h, n, "Dried Meat", &u) != 1 || u != 5)
+            Fail("workbench take (fresh): the kit taken must not be laid back from the holder's answer (a duplicate)");
+        if (coopinv::HandbackMerge(h, b, n, &out) != 0)
+            Fail("workbench take: counted against the fresh baseline it reads as no difference (why the fresh merge exists)");
+        /* trusted: the baseline the other games have still lists the kit */
+        b = h;
+        if (coopinv::HandbackMerge(h, b, n, &out) != 1 || InvMergeRowsOf(out, h, n, "First Aid Kit", &u) != 0)
+            Fail("workbench take (trusted): the kit taken must not be laid back from the holder's answer (a duplicate)");
+        /* part of a stack taken: 2 of the holder's 5 meat */
+        n.clear(); n.push_back(InvSlot("main", 0, 0, "Dried Meat", 3, 1.0f));
+        held.clear(); held.push_back(InvHeld(coopinv::kOpSplit, "main", 0, 0, "Dried Meat", 2, 0));
+        if (coopinv::HandbackMergeHeld(h, n, held, &out) != 1 || InvMergeRowsOf(out, h, n, "Dried Meat", &u) != 1 || u != 3
+            || InvMergeRowsOf(out, h, n, "First Aid Kit", &u) != 1 || u != 1)
+            Fail("workbench part take (fresh): 3 meat stay, the holder's kit stays");
+        /* a take whose record could not be read: never merged over (the box stands) */
+        held.clear(); held.push_back(InvHeld(coopinv::kOpRemove, "main", 1, 0, "", 1, 0));
+        if (coopinv::HandbackMergeHeld(h, n, held, &out) != -1) Fail("workbench take with no record: the merge must refuse");
+    }
+    {   /* the held moves' units */
+        if (coopinv::HeldUnits(InvHeld(coopinv::kOpAdd, "main", 0, 0, "Pack", 0, 0), &u) != 1 || u != 1) Fail("units: an add of 0 is one");
+        if (coopinv::HeldUnits(InvHeld(coopinv::kOpQty, "main", 0, 0, "Dried Meat", 3, 5), &u) != 1 || u != -2) Fail("units: 5 -> 3 is -2");
+        if (coopinv::HeldUnits(InvHeld(coopinv::kOpQty, "main", 0, 0, "Dried Meat", 8, 5), &u) != 1 || u != 3) Fail("units: 5 -> 8 is +3");
+        if (coopinv::HeldUnits(InvHeld(coopinv::kOpQty, "main", 0, 0, "Dried Meat", 3, 0), &u) != 0) Fail("units: a count change with no count before is not counted");
+        if (coopinv::HeldUnits(InvHeld(coopinv::kOpRemove, "main", 0, 0, "Dried Meat", 0, 0), &u) != 0) Fail("units: a remove of no count is not counted");
+        if (coopinv::HeldUnits(InvHeld(coopinv::kOpCharges, "main", 0, 0, "", 0, 0), &u) != 1 || u != 0) Fail("units: a charges change counts nothing");
+    }
+    {   /* the merged layout: this game's rows fixed at their cells, the holder's kit moved off a cell this game's Arrange took */
+        std::vector<coopinv::LaySec> secs(1);
+        secs[0].name = "main"; secs[0].w = 4; secs[0].h = 1;
+        std::vector<coopinv::LayItem> ours(1), theirs(1);
+        ours[0].section = "main"; ours[0].x = 1; ours[0].y = 0; ours[0].w = 1; ours[0].h = 1;
+        theirs[0] = ours[0];
+        if (coopinv::HandbackLayout(secs, ours, &theirs) != 1 || ours[0].x != 1 || theirs[0].x != 0)
+            Fail("layout: this game's row keeps its cell and the holder's row goes to the first free cell");
+    }
+}
+/* inventory-047 (host edits in another player's box): a request about a box this game holds but does not write goes to the owner the
+   drain booked, never to nobody; a landed HOLD or a LAND the writer never answers is timed and given up, never left open for good */
+void t_inv047_host_edits()
+{
+    using namespace coophold;
+    {   /* the target slot (ItemRequestTargetSlot's owner rule) - this game is slot 0, the box's owner slot 1 */
+        if (RequestOwnerSlot(kTsLiveHeld, 1, 0, -1, 0) != 1) Fail("target: the live owner rung names slot 1 - the request goes there");
+        if (RequestOwnerSlot(kTsLiveNone, -1, 1, 1, 0) != 1)
+            Fail("target: no live answer but the drain booked slot 1 as the owner - the request must go to slot 1, not the area rule (-1)");
+        if (RequestOwnerSlot(kTsLiveNone, -1, 0, -1, 0) != -1) Fail("target: no live answer and no owner booked - the area rule decides");
+        if (RequestOwnerSlot(kTsLiveNone, -1, 1, 0, 0) != -1) Fail("target: the booked owner is this game - never a request to itself");
+        if (RequestOwnerSlot(kTsLiveMine, -1, 1, 1, 0) != -1) Fail("target: this game writes the box now - a stale booked owner must not win");
+        if (RequestOwnerSlot(kTsLiveArea, -1, 1, 1, 0) != -1) Fail("target: the live rung steps aside to the area rule - a booked owner must not win");
+        if (RequestOwnerSlot(kTsLiveHeld, 0, 1, 1, 0) != -1) Fail("target: a held answer naming this game itself falls to the area rule, as before");
+    }
+    {   /* the asker's timer (HdAskTick): kind, granted, landed, landRowOpen, overdue, silent, cap */
+        if (AskRowTimer(0, 1, 0, 0, 1, 0, kSilentAskCap) != kAtSkip) Fail("timer: a granted hold on the cursor has no timer");
+        if (AskRowTimer(0, 1, 1, 1, 1, 0, kSilentAskCap) != kAtSkip) Fail("timer: a granted hold has no timer, landed or not");
+        if (AskRowTimer(0, 0, 0, 0, 1, 0, kSilentAskCap) != kAtAsk) Fail("timer: an unanswered hold on the cursor is asked again (unchanged)");
+        if (AskRowTimer(0, 0, 0, 0, 1, kSilentAskCap + 5, kSilentAskCap) != kAtAsk) Fail("timer: a hold still on the cursor is never given up by the timer");
+        if (AskRowTimer(0, 0, 1, 1, 1, 0, kSilentAskCap) != kAtSkip) Fail("timer: a landed hold whose land is open is carried by that land");
+        if (AskRowTimer(0, 0, 1, 0, 0, 0, kSilentAskCap) != kAtWait) Fail("timer: a landed, unanswered hold with no land open waits for its timeout");
+        if (AskRowTimer(0, 0, 1, 0, 1, 0, kSilentAskCap) != kAtGiveUp)
+            Fail("timer: a landed, unanswered hold with no land open is due at its timeout - given up (never sent after its land), not skipped for good");
+        if (AskRowTimer(1, 0, 0, 0, 0, 0, kSilentAskCap) != kAtWait) Fail("timer: a land not yet overdue waits");
+        if (AskRowTimer(1, 0, 0, 0, 1, 0, kSilentAskCap) != kAtAsk) Fail("timer: an overdue land is asked again with the same id");
+        if (AskRowTimer(1, 0, 0, 0, 1, kSilentAskCap - 1, kSilentAskCap) != kAtAsk) Fail("timer: a land below the silent cap is asked again");
+        if (AskRowTimer(1, 0, 0, 0, 1, kSilentAskCap, kSilentAskCap) != kAtGiveUp) Fail("timer: a land unanswered at the silent cap is given up");
+        if (AskRowTimer(1, 1, 0, 0, 1, kSilentAskCap, kSilentAskCap) != kAtGiveUp) Fail("timer: a land's own grant flag is not a hold's - the cap applies");
+        if (kSilentAskCap < 2) Fail("timer: the silent cap must allow at least one re-ask before giving up");
+    }
+    {   /* the drain's lone change to another player's box */
+        if (LoneChangeRides(1, 1) != 1) Fail("lone change: a request open on the box, owner slot 1 - it rides that request (boxOwnerRides)");
+        if (LoneChangeRides(0, 1) != 0) Fail("lone change: no request open - dropped and re-asked (boxOwnerUnpaired)");
+        if (LoneChangeRides(1, -1) != 0) Fail("lone change: no owner slot known - dropped and re-asked (boxOwnerUnpaired)");
+    }
+}
+/* inventory-048 (Arrange in another player's box snaps back): an in-box rearrangement by this game, on a box another game writes, is
+   journalled as held moves (no cursor item, no P105 row of its own), and an ordinary answer is merged over it - this game's cells for the
+   records it touched, the holder's counts for every record, never a second copy of a record that only changed cell */
+void t_inv048_arrange()
+{
+    std::vector<coopinv::Slot> h, n;
+    std::vector<coopinv::HeldMove> mv;
+    std::vector<coopinv::MergeRow> out;
+    long long u = 0;
+    int touched = -1;
+    {   /* 1. an in-box move (no cursor item) against a holder answer with the old cell: the local cell stands */
+        h.clear(); n.clear(); mv.clear();
+        h.push_back(InvSlot("main", 0, 0, "Dried Meat", 5, 1.0f));
+        n.push_back(InvSlot("main", 1, 0, "Dried Meat", 5, 1.0f));
+        mv.push_back(InvHeld(coopinv::kOpRemove, "main", 0, 0, "Dried Meat", 5, 0));
+        mv.push_back(InvHeld(coopinv::kOpAdd, "main", 1, 0, "Dried Meat", 5, 0));
+        if (coopinv::ArrangeMerge(h, n, mv, &out, &touched) != 1 || out.size() != 1 || out[0].from != 1 || n[out[0].index].x != 1 || out[0].qty != 5)
+            Fail("arrange: an in-box move must keep this game's cell over the holder's old one");
+        if (touched != 1) Fail("arrange: one record touched");
+        /* 2. the same move never duplicates the record that only changed cell */
+        if (InvMergeRowsOf(out, h, n, "Dried Meat", &u) != 1 || u != 5) Fail("arrange: a record that only changed cell must be one row of 5, not ours and the holder's");
+        /* without the journal (the 0.4.6 road for an ordinary answer): the holder's rows as they are - the snap back */
+        mv.clear();
+        if (coopinv::ArrangeMerge(h, n, mv, &out, &touched) != 0 || out.size() != 1 || out[0].from != 0 || h[out[0].index].x != 0 || touched != 0)
+            Fail("arrange: no journalled move - the holder's rows as they are");
+    }
+    {   /* 3. Kenshi's Arrange over a whole box: two records moved, a third the holder added while we arranged */
+        h.clear(); n.clear(); mv.clear();
+        h.push_back(InvSlot("main", 3, 0, "Dried Meat", 5, 1.0f));
+        h.push_back(InvSlot("main", 2, 0, "Steel Bar", 4, 1.0f));
+        h.push_back(InvSlot("main", 0, 0, "First Aid Kit", 1, 40.0f));   /* the holder's new kit, at a cell our Arrange took */
+        n.push_back(InvSlot("main", 0, 0, "Dried Meat", 5, 1.0f));
+        n.push_back(InvSlot("main", 1, 0, "Steel Bar", 4, 1.0f));
+        mv.push_back(InvHeld(coopinv::kOpRemove, "main", 3, 0, "Dried Meat", 5, 0));
+        mv.push_back(InvHeld(coopinv::kOpAdd, "main", 0, 0, "Dried Meat", 5, 0));
+        mv.push_back(InvHeld(coopinv::kOpRemove, "main", 2, 0, "Steel Bar", 4, 0));
+        mv.push_back(InvHeld(coopinv::kOpAdd, "main", 1, 0, "Steel Bar", 4, 0));
+        if (coopinv::ArrangeMerge(h, n, mv, &out, &touched) != 1 || out.size() != 3 || touched != 2)
+            Fail("arrange (whole box): our two rows and the holder's kit");
+        if (InvMergeRowsOf(out, h, n, "Dried Meat", &u) != 1 || u != 5 || InvMergeRowsOf(out, h, n, "Steel Bar", &u) != 1 || u != 4
+            || InvMergeRowsOf(out, h, n, "First Aid Kit", &u) != 1 || u != 1)
+            Fail("arrange (whole box): one row per record, the holder's counts");
+        if (out[0].from != 1 || n[out[0].index].x != 0 || out[1].from != 1 || n[out[1].index].x != 1 || out[2].from != 0 || h[out[2].index].sid != "First Aid Kit")
+            Fail("arrange (whole box): our rows at our cells first, then the holder's kit (the layout moves it off our cell)");
+        if (coopinv::ArrangeUnitsOff(mv) != 0) Fail("arrange (whole box): a pure rearrangement has no units off");
+    }
+    {   /* 4. a stack merge inside the box: remove one stack, the other's count up - one row of the sum */
+        h.clear(); n.clear(); mv.clear();
+        h.push_back(InvSlot("main", 0, 0, "Dried Meat", 3, 1.0f));
+        h.push_back(InvSlot("main", 1, 0, "Dried Meat", 2, 1.0f));
+        n.push_back(InvSlot("main", 0, 0, "Dried Meat", 5, 1.0f));
+        mv.push_back(InvHeld(coopinv::kOpRemove, "main", 1, 0, "Dried Meat", 2, 0));
+        mv.push_back(InvHeld(coopinv::kOpQty, "main", 0, 0, "Dried Meat", 5, 3));
+        if (coopinv::ArrangeMerge(h, n, mv, &out) != 1 || InvMergeRowsOf(out, h, n, "Dried Meat", &u) != 1 || u != 5 || out[0].from != 1)
+            Fail("arrange (stack merge): one row of 5 at this game's cell, not this game's 5 and the holder's 2");
+        if (coopinv::ArrangeUnitsOff(mv) != 0) Fail("arrange (stack merge): -2 and +2 sum to zero");
+    }
+    {   /* 5. a split inside the box: both of this game's stacks stand, the total is the holder's */
+        h.clear(); n.clear(); mv.clear();
+        h.push_back(InvSlot("main", 0, 0, "Dried Meat", 5, 1.0f));
+        n.push_back(InvSlot("main", 0, 0, "Dried Meat", 3, 1.0f));
+        n.push_back(InvSlot("main", 2, 0, "Dried Meat", 2, 1.0f));
+        mv.push_back(InvHeld(coopinv::kOpSplit, "main", 0, 0, "Dried Meat", 2, 0));
+        mv.push_back(InvHeld(coopinv::kOpAdd, "main", 2, 0, "Dried Meat", 2, 0));
+        if (coopinv::ArrangeMerge(h, n, mv, &out) != 1 || InvMergeRowsOf(out, h, n, "Dried Meat", &u) != 2 || u != 5)
+            Fail("arrange (split): this game's two stacks, 5 in all");
+        if (coopinv::ArrangeUnitsOff(mv) != 0) Fail("arrange (split): -2 off the stack and +2 filed sum to zero");
+    }
+    {   /* 5b. the holder has MORE of a touched record than this game shows (it put 3 in while we arranged): our cell, the holder's 8 */
+        h.clear(); n.clear(); mv.clear();
+        h.push_back(InvSlot("main", 0, 0, "Dried Meat", 8, 1.0f));
+        n.push_back(InvSlot("main", 1, 0, "Dried Meat", 5, 1.0f));
+        mv.push_back(InvHeld(coopinv::kOpRemove, "main", 0, 0, "Dried Meat", 5, 0));
+        mv.push_back(InvHeld(coopinv::kOpAdd, "main", 1, 0, "Dried Meat", 5, 0));
+        if (coopinv::ArrangeMerge(h, n, mv, &out) != 1 || InvMergeRowsOf(out, h, n, "Dried Meat", &u) < 1 || u != 8)
+            Fail("arrange (holder has more): every unit the holder has, none lost to this game's older count");
+        int ourCell = 0;
+        for (size_t r = 0; r < out.size(); ++r) if (out[r].from == 1 && n[out[r].index].x == 1) ourCell = 1;
+        if (ourCell == 0) Fail("arrange (holder has more): this game's cell stands for the record it moved");
+    }
+    {   /* 5c. a touched record over several of this game's stacks, the holder has fewer: trimmed to the holder's count, never more */
+        h.clear(); n.clear(); mv.clear();
+        h.push_back(InvSlot("main", 0, 0, "Dried Meat", 4, 1.0f));
+        n.push_back(InvSlot("main", 1, 0, "Dried Meat", 3, 1.0f));
+        n.push_back(InvSlot("main", 2, 0, "Dried Meat", 2, 1.0f));
+        mv.push_back(InvHeld(coopinv::kOpSplit, "main", 1, 0, "Dried Meat", 2, 0));
+        mv.push_back(InvHeld(coopinv::kOpAdd, "main", 2, 0, "Dried Meat", 2, 0));
+        if (coopinv::ArrangeMerge(h, n, mv, &out) != 1 || InvMergeRowsOf(out, h, n, "Dried Meat", &u) < 1 || u != 4)
+            Fail("arrange (several stacks, holder has fewer): 4 in all, at this game's cells");
+        for (size_t r = 0; r < out.size(); ++r)
+            if (out[r].from == 0 && h[out[r].index].sid == "Dried Meat") Fail("arrange (several stacks): no holder row beside this game's rows of it");
+    }
+    {   /* 5d. units off: one record balanced, another with a move that cannot be counted - only the second is named */
+        mv.clear();
+        mv.push_back(InvHeld(coopinv::kOpRemove, "main", 0, 0, "Dried Meat", 5, 0));
+        mv.push_back(InvHeld(coopinv::kOpAdd, "main", 1, 0, "Dried Meat", 5, 0));
+        mv.push_back(InvHeld(coopinv::kOpRemove, "main", 2, 0, "Steel Bar", 4, 0));
+        mv.push_back(InvHeld(coopinv::kOpAdd, "main", 3, 0, "Steel Bar", 4, 0));
+        mv.push_back(InvHeld(coopinv::kOpQty, "main", 3, 0, "Steel Bar", 6, 0));   /* no count before: uncountable */
+        if (coopinv::ArrangeUnitsOff(mv) != 1) Fail("units off: a balanced record and one with an uncountable move - one named");
+        mv.push_back(InvHeld(coopinv::kOpRemove, "main", 5, 0, "Rice", 0, 0));   /* a remove with no count, no other move of Rice */
+        if (coopinv::ArrangeUnitsOff(mv) != 2) Fail("units off: a record with only an uncountable move is named too");
+    }
+    {   /* 5e. a refused move (or one landed elsewhere) is NOT kept: its record leaves the journal, the holder's cell stands */
+        h.clear(); n.clear(); mv.clear();
+        h.push_back(InvSlot("main", 0, 0, "Dried Meat", 5, 1.0f));
+        h.push_back(InvSlot("main", 2, 0, "Steel Bar", 4, 1.0f));
+        n.push_back(InvSlot("main", 1, 0, "Dried Meat", 5, 1.0f));
+        n.push_back(InvSlot("main", 3, 0, "Steel Bar", 4, 1.0f));
+        mv.push_back(InvHeld(coopinv::kOpRemove, "main", 0, 0, "Dried Meat", 5, 0));
+        mv.push_back(InvHeld(coopinv::kOpAdd, "main", 1, 0, "Dried Meat", 5, 0));
+        mv.push_back(InvHeld(coopinv::kOpRemove, "main", 2, 0, "Steel Bar", 4, 0));
+        mv.push_back(InvHeld(coopinv::kOpAdd, "main", 3, 0, "Steel Bar", 4, 0));
+        if (coopinv::ArrangeDropRecord(&mv, "Steel Bar") != 2 || mv.size() != 2) Fail("drop record: both halves of the refused record leave");
+        if (coopinv::ArrangeDropRecord(&mv, "") != 0 || coopinv::ArrangeDropRecord(&mv, "Rice") != 0 || mv.size() != 2) Fail("drop record: no name, no other record");
+        if (coopinv::ArrangeMerge(h, n, mv, &out, &touched) != 1 || touched != 1) Fail("drop record: one record still touched");
+        for (size_t r = 0; r < out.size(); ++r)
+        {
+            const coopinv::Slot& s = (out[r].from == 1) ? n[out[r].index] : h[out[r].index];
+            if (s.sid == "Steel Bar" && (out[r].from != 0 || s.x != 2)) Fail("drop record: the refused record is the holder's row at the holder's cell");
+            if (s.sid == "Dried Meat" && (out[r].from != 1 || s.x != 1)) Fail("drop record: the record answered exact keeps this game's cell");
+        }
+    }
+    {   /* 6. the holder took 2 while we arranged: our cell, the holder's count */
+        h.clear(); n.clear(); mv.clear();
+        h.push_back(InvSlot("main", 0, 0, "Dried Meat", 3, 1.0f));
+        n.push_back(InvSlot("main", 1, 0, "Dried Meat", 5, 1.0f));
+        mv.push_back(InvHeld(coopinv::kOpRemove, "main", 0, 0, "Dried Meat", 5, 0));
+        mv.push_back(InvHeld(coopinv::kOpAdd, "main", 1, 0, "Dried Meat", 5, 0));
+        if (coopinv::ArrangeMerge(h, n, mv, &out) != 1 || out.size() != 1 || out[0].from != 1 || n[out[0].index].x != 1 || out[0].qty != 3)
+            Fail("arrange (holder took 2): one row of 3 at this game's cell - never more than the writer has");
+        /* the holder took it all: nothing of it here (no ghost of a record the writer no longer has) */
+        h.clear(); h.push_back(InvSlot("main", 4, 0, "Rice", 1, 1.0f));
+        if (coopinv::ArrangeMerge(h, n, mv, &out) != 0 || InvMergeRowsOf(out, h, n, "Dried Meat", &u) != 0 || InvMergeRowsOf(out, h, n, "Rice", &u) != 1)
+            Fail("arrange (holder took all): no meat row - the holder's rows as they are (its rice)");
+    }
+    {   /* 7. an untouched record: the holder's rows, even where this game's stale copy has it elsewhere */
+        h.clear(); n.clear(); mv.clear();
+        h.push_back(InvSlot("main", 0, 0, "Dried Meat", 5, 1.0f));
+        h.push_back(InvSlot("main", 2, 0, "First Aid Kit", 1, 40.0f));
+        n.push_back(InvSlot("main", 1, 0, "Dried Meat", 5, 1.0f));
+        n.push_back(InvSlot("main", 3, 0, "First Aid Kit", 1, 40.0f));
+        mv.push_back(InvHeld(coopinv::kOpRemove, "main", 0, 0, "Dried Meat", 5, 0));
+        mv.push_back(InvHeld(coopinv::kOpAdd, "main", 1, 0, "Dried Meat", 5, 0));
+        if (coopinv::ArrangeMerge(h, n, mv, &out) != 1 || out.size() != 2 || out[0].from != 1 || n[out[0].index].sid != "Dried Meat"
+            || out[1].from != 0 || h[out[1].index].sid != "First Aid Kit" || h[out[1].index].x != 2)
+            Fail("arrange (untouched record): the kit is the holder's row at the holder's cell");
+        /* a move whose record could not be named touches nothing */
+        mv.clear();
+        mv.push_back(InvHeld(coopinv::kOpRemove, "main", 0, 0, "", 5, 0));
+        if (coopinv::ArrangeMerge(h, n, mv, &out, &touched) != 0 || touched != 0) Fail("arrange (unnamed move): touches no record - the holder's rows");
+        /* a charges change names a record but moves nothing */
+        mv.clear();
+        mv.push_back(InvHeld(coopinv::kOpCharges, "main", 3, 0, "First Aid Kit", 0, 0));
+        if (coopinv::ArrangeMerge(h, n, mv, &out, &touched) != 0 || touched != 0) Fail("arrange (charges): not a rearrangement");
+    }
+    {   /* 8. the holder already has this game's cells: its rows as they are (a plain swap, nothing merged) */
+        h.clear(); n.clear(); mv.clear();
+        h.push_back(InvSlot("main", 1, 0, "Dried Meat", 5, 1.0f));
+        n = h;
+        mv.push_back(InvHeld(coopinv::kOpRemove, "main", 0, 0, "Dried Meat", 5, 0));
+        mv.push_back(InvHeld(coopinv::kOpAdd, "main", 1, 0, "Dried Meat", 5, 0));
+        if (coopinv::ArrangeMerge(h, n, mv, &out) != 0 || out.size() != 1 || out[0].from != 0) Fail("arrange: the writer landed it exact - its rows as they are");
+    }
+    {   /* 9. not a pure rearrangement: a Shift+Right-Click put bars in (a lone add the writer never had) - named, the holder's count stands */
+        h.clear(); n.clear(); mv.clear();
+        h.push_back(InvSlot("main", 0, 0, "Dried Meat", 5, 1.0f));
+        n = h; n.push_back(InvSlot("main", 1, 0, "Steel Bar", 5, 1.0f));
+        mv.push_back(InvHeld(coopinv::kOpAdd, "main", 1, 0, "Steel Bar", 5, 0));
+        if (coopinv::ArrangeUnitsOff(mv) != 1) Fail("arrange (lone add): one record whose units do not sum to zero");
+        if (coopinv::ArrangeMerge(h, n, mv, &out) != 0 || InvMergeRowsOf(out, h, n, "Steel Bar", &u) != 0)
+            Fail("arrange (lone add): the writer has no bars - none are made here (only the writer writes the box)");
+        mv.clear(); mv.push_back(InvHeld(coopinv::kOpQty, "main", 0, 0, "Dried Meat", 7, 0));
+        if (coopinv::ArrangeUnitsOff(mv) != 1) Fail("arrange: a count change with no count before cannot be counted - named");
+    }
+    {   /* the journal's life and the answer's road */
+        /* ArrangeLive(moves, over, pending, unsent, lastAt, now, keepMs) */
+        if (coopinv::ArrangeLive(0, 0, 0, 1, 100, 200, 30000) != 0) Fail("live: no moves - no journal");
+        if (coopinv::ArrangeLive(3, 1, 0, 1, 100, 200, 30000) != 0) Fail("live: over its cap - not merged");
+        if (coopinv::ArrangeLive(3, 1, 2, 0, 100, 200, 30000) != 0) Fail("live: over its cap - not merged, LANDs out or not");
+        if (coopinv::ArrangeLive(3, 0, 0, 1, 100, 200, 30000) != 1) Fail("live: a fresh journal with a change no request carried");
+        if (coopinv::ArrangeLive(3, 0, 0, 1, 100, 30100, 30000) != 0) Fail("live: an unsent change at the keep time has ended");
+        if (coopinv::ArrangeLive(3, 0, 0, 1, 0xFFFFFF00u, 0x100u, 30000) != 1) Fail("live: wrap-safe ticks");
+        if (coopinv::ArrangeLive(3, 0, 2, 0, 100, 90100, 30000) != 1) Fail("live: a LAND still out keeps it past the keep time (the writer has not answered)");
+        if (coopinv::ArrangeLive(3, 0, 0, 0, 100, 200, 30000) != 0) Fail("live: every move answered exact, nothing unsent - the writer's box is this layout: ended");
+        if (coopinv::ArrangeApplies(0, 0, 0, 0, 1) != 1) Fail("applies: an ordinary answer over a live journal is merged");
+        if (coopinv::ArrangeApplies(0, 0, 0, 0, 0) != 0) Fail("applies: no live journal - the answer as before");
+        if (coopinv::ArrangeApplies(1, 0, 0, 0, 1) != 0) Fail("applies: a hand-back's answer keeps the hand-back's merge");
+        if (coopinv::ArrangeApplies(0, 1, 0, 0, 1) != 0) Fail("applies: the stored record's apply keeps its own merge");
+        if (coopinv::ArrangeApplies(0, 0, 1, 0, 1) != 0) Fail("applies: a pull is this game becoming the writer - not a mirror's merge");
+        if (coopinv::ArrangeApplies(0, 0, 0, 1, 1) != 0) Fail("applies: rows owed to the safety net keep their road");
+    }
+}
+coopinv::ArrangeOp InvArrOp(int op, int x, const char* sid, int qty, int qtyBefore, unsigned long long obj)
+{
+    coopinv::ArrangeOp o; o.op = op; o.section = "main"; o.x = x; o.y = 0; o.sid = sid; o.qty = qty; o.qtyBefore = qtyBefore; o.obj = obj;
+    return o;
+}
+/* inventory-048 (second pass): the arrangement goes to the writer as HOLD + LAND inside the box. Which of one drain's in-box changes
+   make moves (ArrangeSends), in which order, whether the batch goes (BatchRoomOk), and which LAND answers keep this game's cell. */
+void t_inv048_arrange_send()
+{
+    std::vector<coopinv::ArrangeOp> ops;
+    std::vector<coopinv::ArrangeSend> out;
+    int unsent = -1;
+    {   /* 1. Kenshi's Arrange as removes then re-adds of the same objects: a swap of two items - two placements, nothing unsent */
+        ops.clear();
+        ops.push_back(InvArrOp(coopinv::kOpRemove, 0, "", 1, 0, 11));
+        ops.push_back(InvArrOp(coopinv::kOpRemove, 1, "", 1, 0, 12));
+        ops.push_back(InvArrOp(coopinv::kOpAdd, 1, "Katana", 1, 0, 11));
+        ops.push_back(InvArrOp(coopinv::kOpAdd, 0, "Helmet", 1, 0, 12));
+        if (coopinv::ArrangeSends(ops, &out, &unsent) != 2 || unsent != 0) Fail("sends (swap): two moves, nothing unsent");
+        if (out[0].from != 0 || out[0].to != 2 || out[0].toX != 1 || out[0].sid != "Katana" || out[0].how != coopinv::kArrSendPlace
+            || out[1].from != 1 || out[1].toX != 0 || out[1].sid != "Helmet")
+            Fail("sends (swap): each item's old cell to its new one, named by its add");
+    }
+    {   /* 2. an object that went round twice: its first cell to its last, one move */
+        ops.clear();
+        ops.push_back(InvArrOp(coopinv::kOpRemove, 0, "", 5, 0, 11));
+        ops.push_back(InvArrOp(coopinv::kOpAdd, 3, "Dried Meat", 5, 0, 11));
+        ops.push_back(InvArrOp(coopinv::kOpRemove, 3, "", 5, 0, 11));
+        ops.push_back(InvArrOp(coopinv::kOpAdd, 6, "Dried Meat", 5, 0, 11));
+        if (coopinv::ArrangeSends(ops, &out, &unsent) != 1 || unsent != 0 || out[0].from != 0 || out[0].toX != 6 || out[0].units != 5)
+            Fail("sends (round twice): one move, 0 -> 6, x5");
+        /* out and straight back to its own cell: nothing to send, nothing unsent */
+        ops.clear();
+        ops.push_back(InvArrOp(coopinv::kOpRemove, 2, "", 5, 0, 11));
+        ops.push_back(InvArrOp(coopinv::kOpAdd, 2, "Dried Meat", 5, 0, 11));
+        if (coopinv::ArrangeSends(ops, &out, &unsent) != 0 || unsent != 0) Fail("sends: back where it began - nothing sent, nothing unsent");
+    }
+    {   /* 3. a stack merge: the gone stack (unnamed: a remove reads no fields) onto the stack whose count rose - merged, x2 */
+        ops.clear();
+        ops.push_back(InvArrOp(coopinv::kOpRemove, 1, "", 2, 0, 21));
+        ops.push_back(InvArrOp(coopinv::kOpQty, 0, "Dried Meat", 5, 3, 22));
+        if (coopinv::ArrangeSends(ops, &out, &unsent) != 1 || unsent != 0 || out[0].how != coopinv::kArrSendMerge || out[0].from != 0
+            || out[0].to != 1 || out[0].toX != 0 || out[0].units != 2 || out[0].sid != "Dried Meat")
+            Fail("sends (stack merge): the gone stack's cell onto the risen stack, merged, the rise's units and record");
+        /* the engine drained the gone stack before its remove rang (count 0): still that merge */
+        ops[0].qty = 0;
+        if (coopinv::ArrangeSends(ops, &out, &unsent) != 1 || out[0].how != coopinv::kArrSendMerge || out[0].units != 2) Fail("sends (drained merge): merged x2");
+        /* a gone stack of ANOTHER record is not merged onto it */
+        ops[0].qty = 2; ops[0].sid = "Steel Bar";
+        if (coopinv::ArrangeSends(ops, &out, &unsent) != 0 || unsent != 2) Fail("sends: no merge across records - both unsent");
+    }
+    {   /* 4. the merge's target stack itself moved: the placement first, then the merge onto its NEW cell */
+        ops.clear();
+        ops.push_back(InvArrOp(coopinv::kOpRemove, 1, "", 2, 0, 21));
+        ops.push_back(InvArrOp(coopinv::kOpRemove, 0, "", 3, 0, 22));
+        ops.push_back(InvArrOp(coopinv::kOpAdd, 4, "Dried Meat", 3, 0, 22));
+        ops.push_back(InvArrOp(coopinv::kOpQty, 4, "Dried Meat", 5, 3, 22));
+        if (coopinv::ArrangeSends(ops, &out, &unsent) != 2 || unsent != 0) Fail("sends (merge onto a moved stack): two moves");
+        if (out[0].how != coopinv::kArrSendPlace || out[0].from != 1 || out[0].toX != 4
+            || out[1].how != coopinv::kArrSendMerge || out[1].from != 0 || out[1].toX != 4)
+            Fail("sends (merge onto a moved stack): the stack placed at 4 first, then the gone one merged onto it at 4");
+        /* the target stack was removed at the end (merged on again): no merge onto a stack that is gone */
+        ops.push_back(InvArrOp(coopinv::kOpRemove, 4, "", 5, 0, 22));
+        if (coopinv::ArrangeSends(ops, &out, &unsent) != 0 || unsent != 5) Fail("sends: no merge onto a stack that is gone at the end");
+    }
+    {   /* 4b (third pass). Qty -> Remove -> Add: the merge rose the stack BEFORE it moved. The writer still holds the count before the
+           rise at the old cell, so the placement carries that (x3), the merge its rise (x2): the batch moves 5, what exists - not 5 + 2 */
+        ops.clear();
+        ops.push_back(InvArrOp(coopinv::kOpRemove, 1, "", 2, 0, 21));
+        ops.push_back(InvArrOp(coopinv::kOpQty, 0, "Dried Meat", 5, 3, 22));
+        ops.push_back(InvArrOp(coopinv::kOpRemove, 0, "", 5, 0, 22));
+        ops.push_back(InvArrOp(coopinv::kOpAdd, 4, "Dried Meat", 5, 0, 22));
+        if (coopinv::ArrangeSends(ops, &out, &unsent) != 2 || unsent != 0) Fail("sends (Qty -> Remove -> Add): two moves, nothing unsent");
+        if (out[0].how != coopinv::kArrSendPlace || out[0].from != 2 || out[0].toX != 4 || out[0].units != 3)
+            Fail("sends (Qty -> Remove -> Add): the stack placed with the writer's count x3, not the risen x5");
+        if (out[1].how != coopinv::kArrSendMerge || out[1].from != 0 || out[1].toX != 4 || out[1].units != 2)
+            Fail("sends (Qty -> Remove -> Add): the gone stack merged x2 onto the stack's new cell");
+        if (out[0].units + out[1].units != 5) Fail("sends (Qty -> Remove -> Add): the batch moves the units that exist");
+        /* no rise before it: the placement is the remove's count, as before */
+        ops.erase(ops.begin() + 1);
+        if (coopinv::ArrangeSends(ops, &out, &unsent) != 1 || out[0].units != 5 || unsent != 1) Fail("sends: a placement with no rise first carries its remove's count");
+    }
+    {   /* 3b (third pass). A drained merge whose fall rang: the engine emptied the gone stack (op 2, 2 -> 0) before its remove rang at 0.
+           The fall is covered with the merge (nothing unsent: the journal can end), and the units are counted once */
+        ops.clear();
+        ops.push_back(InvArrOp(coopinv::kOpQty, 1, "", 0, 2, 21));
+        ops.push_back(InvArrOp(coopinv::kOpRemove, 1, "", 0, 0, 21));
+        ops.push_back(InvArrOp(coopinv::kOpQty, 0, "Dried Meat", 5, 3, 22));
+        if (coopinv::ArrangeSends(ops, &out, &unsent) != 1 || unsent != 0) Fail("sends (drained merge, fall rang): one merge, the fall covered - nothing unsent");
+        if (out[0].how != coopinv::kArrSendMerge || out[0].from != 1 || out[0].fall != 0 || out[0].units != 2 || out[0].toX != 0)
+            Fail("sends (drained merge, fall rang): the remove's cell merged x2, the fall named");
+        /* the journal of it: fall, remove at 0, rise - the record's units sum to zero once folded (not off, not -2) */
+        std::vector<coopinv::HeldMove> jm(3);
+        jm[0].op = coopinv::kOpQty; jm[0].sid = "Dried Meat"; jm[0].qty = 0; jm[0].qtyBefore = 2;
+        jm[1].op = coopinv::kOpRemove; jm[1].sid = "Dried Meat"; jm[1].qty = 0;
+        jm[2].op = coopinv::kOpQty; jm[2].sid = "Dried Meat"; jm[2].qty = 5; jm[2].qtyBefore = 3;
+        if (coopinv::ArrangeUnitsOff(jm) != 1) Fail("units: a remove at 0 reads as units unknown before the fold");
+        coopinv::ArrangeMergeUnitsOnce(&jm, 1, 0, out[0].units);
+        if (coopinv::ArrangeUnitsOff(jm) != 0 || jm[1].qty != 2 || jm[0].qty != 2) Fail("units: the drained merge counted once - the fall folded into its remove");
+        /* no fall seen: the remove takes the rise (as the second pass did) */
+        std::vector<coopinv::HeldMove> jn(jm.begin() + 1, jm.end());
+        jn[0].qty = 0;
+        coopinv::ArrangeMergeUnitsOnce(&jn, 0, -1, 2);
+        if (coopinv::ArrangeUnitsOff(jn) != 0 || jn[0].qty != 2) Fail("units: a remove at 0 with no fall takes the rise");
+        /* a fall that drained ANOTHER count than the rise is no pure merge: not sent, all three unsent */
+        ops[0].qtyBefore = 3;
+        if (coopinv::ArrangeSends(ops, &out, &unsent) != 0 || unsent != 3) Fail("sends: a drained count that is not the rise is no merge");
+        /* a fall that left units (2 -> 1) is not the drain-to-0 of a merge: the remove's own count 1 is matched, the fall stays unsent */
+        ops[0].qtyBefore = 2; ops[0].qty = 1; ops[1].qty = 1; ops[2].qty = 4;
+        if (coopinv::ArrangeSends(ops, &out, &unsent) != 1 || out[0].fall != -1 || unsent != 1) Fail("sends: a fall that leaves units is not covered by the merge");
+    }
+    {   /* 5. a re-add of ANOTHER object: a gone one and a new one, same record (or the gone one unnamed), same count */
+        ops.clear();
+        ops.push_back(InvArrOp(coopinv::kOpRemove, 0, "", 5, 0, 31));
+        ops.push_back(InvArrOp(coopinv::kOpAdd, 2, "Dried Meat", 5, 0, 32));
+        if (coopinv::ArrangeSends(ops, &out, &unsent) != 1 || unsent != 0 || out[0].from != 0 || out[0].to != 1 || out[0].toX != 2 || out[0].sid != "Dried Meat")
+            Fail("sends (re-add): old cell to new cell");
+        ops[1].qty = 4;   /* another count: not the same item - not sent */
+        if (coopinv::ArrangeSends(ops, &out, &unsent) != 0 || unsent != 2) Fail("sends (re-add): another count is no move");
+    }
+    {   /* 6. no request form: a lone add (a Shift+Right-Click in), a split, a count fall, an unnamed one-tick move - unsent; a charges change moves nothing */
+        ops.clear();
+        ops.push_back(InvArrOp(coopinv::kOpAdd, 1, "Steel Bar", 5, 0, 41));
+        ops.push_back(InvArrOp(coopinv::kOpSplit, 2, "Dried Meat", 2, 0, 42));
+        ops.push_back(InvArrOp(coopinv::kOpQty, 3, "Rice", 2, 5, 43));
+        ops.push_back(InvArrOp(coopinv::kOpRemove, 4, "", 1, 0, 44));
+        ops.push_back(InvArrOp(coopinv::kOpAdd, 5, "", 1, 0, 44));
+        ops.push_back(InvArrOp(coopinv::kOpCharges, 6, "First Aid Kit", 0, 0, 45));
+        if (coopinv::ArrangeSends(ops, &out, &unsent) != 0 || unsent != 5) Fail("sends: nothing with no request form is sent - five unsent, the charges change not counted");
+        /* an object of unknown pointer (0) is a change on its own: never grouped with another 0 */
+        ops.clear();
+        ops.push_back(InvArrOp(coopinv::kOpRemove, 0, "", 1, 0, 0));
+        ops.push_back(InvArrOp(coopinv::kOpAdd, 1, "Katana", 1, 0, 0));
+        if (coopinv::ArrangeSends(ops, &out, &unsent) != 1 || out[0].from != 0 || out[0].to != 1) Fail("sends: pointer 0 - gone and new, paired by record and count");
+    }
+    {   /* 7. the batch goes whole or not at all: every HOLD before any LAND needs 2 rows per move, at most the cap */
+        if (coophold::BatchRoomOk(64, 0, 1, 24) != coophold::HoldRoomOk(64, 0)) Fail("batch: one move is HoldRoomOk");
+        if (coophold::BatchRoomOk(64, 0, 24, 24) != 1) Fail("batch: 24 moves fit an empty table");
+        if (coophold::BatchRoomOk(64, 0, 25, 24) != 0) Fail("batch: past the cap - not sent (the writer's hold table must take them all)");
+        if (coophold::BatchRoomOk(20, 2, 9, 24) != 1 || coophold::BatchRoomOk(20, 2, 10, 24) != 0) Fail("batch: rows for every hold, its land and the open holds' lands");
+        if (coophold::BatchRoomOk(64, 0, 0, 24) != 0) Fail("batch: nothing to send");
+    }
+    {   /* 8. which LAND answers keep this game's cell */
+        if (coophold::LandKeptExact(1, 1, coophold::kWhereExact) != 1) Fail("land kept: exact");
+        if (coophold::LandKeptExact(1, 0, coophold::kWhereFree) != 1) Fail("land kept: no LND1 block reads as exact (AnswerAction's reading)");
+        if (coophold::LandKeptExact(1, 1, coophold::kWhereOld) != 0) Fail("land kept: landed back on its old cell - the writer's cell stands");
+        if (coophold::LandKeptExact(1, 1, coophold::kWhereFree) != 0 || coophold::LandKeptExact(1, 1, coophold::kWhereKept) != 0) Fail("land kept: elsewhere / kept");
+        if (coophold::LandKeptExact(0, 1, coophold::kWhereExact) != 0) Fail("land kept: refused (or given up) is never kept");
+    }
+}
 void t_inv2a_net_diff()
 {
     std::vector<coopinv::Slot> base, cur;
@@ -2185,28 +2729,28 @@ void t_inv2a_net_diff()
         n = b;
         if (coopinv::HandbackMerge(h, b, n, &out) != 0 || out.size() != 2 || out[0].from != 0 || out[0].qty != 5 || out[1].qty != 1)
             Fail("merge: no local difference must lay the holder's rows unchanged");
-        /* add: the holder's rows are laid first, then a pack put in during the wait */
+        /* add: this game's rows go first at their own cells (a pack put in during the wait among them), then the holder's kit */
         n = b; n.push_back(InvSlot("main", 2, 0, "Pack", 1, 1.0f));
-        if (coopinv::HandbackMerge(h, b, n, &out) != 1 || out.size() != 3 || out[0].from != 0 || out[0].qty != 5 || out[1].from != 0
-            || out[1].qty != 1 || out[2].from != 1 || n[out[2].index].sid != "Pack" || out[2].qty != 1)
-            Fail("merge: the holder's rows are laid first and an item added during the wait after them");
-        /* add to a stack: the holder's stack of the record grows */
+        if (coopinv::HandbackMerge(h, b, n, &out) != 1 || out.size() != 3 || out[0].from != 1 || out[0].qty != 5 || out[1].from != 1
+            || n[out[1].index].sid != "Pack" || out[1].qty != 1 || out[2].from != 0 || out[2].index != 1 || out[2].qty != 1)
+            Fail("merge: this game's rows are laid first and the holder's kit after them");
+        /* add to a stack: this game's stack of the record stands as it is */
         n.clear(); n.push_back(InvSlot("main", 0, 0, "Dried Meat", 8, 1.0f));
-        if (coopinv::HandbackMerge(h, b, n, &out) != 1 || out.size() != 2 || out[0].from != 0 || out[0].qty != 8)
-            Fail("merge: a stack grown during the wait must grow the holder's stack");
+        if (coopinv::HandbackMerge(h, b, n, &out) != 1 || out.size() != 2 || out[0].from != 1 || out[0].qty != 8)
+            Fail("merge: a stack grown during the wait must stand");
         /* remove: meat taken out during the wait leaves the holder's meat */
         n.clear();
         if (coopinv::HandbackMerge(h, b, n, &out) != 1 || out.size() != 1 || out[0].from != 0 || out[0].index != 1 || out[0].qty != 1)
             Fail("merge: an item taken during the wait must be taken from the holder's rows");
-        /* remove, not present: the holder has no meat - nothing goes below zero, the rest stands */
+        /* remove, not present: the holder has no meat - nothing goes below zero, the rest stands (the holder's box as it is) */
         std::vector<coopinv::Slot> h2(1, InvSlot("main", 1, 0, "First Aid Kit", 1, 40.0f));
-        if (coopinv::HandbackMerge(h2, b, n, &out) != 1 || out.size() != 1 || out[0].from != 0 || out[0].qty != 1)
+        if (coopinv::HandbackMerge(h2, b, n, &out) != 0 || out.size() != 1 || out[0].from != 0 || out[0].qty != 1)
             Fail("merge: taking a record the holder has not must take nothing");
         /* partial remove: 2 of 5 taken during the wait */
         n.clear(); n.push_back(InvSlot("main", 0, 0, "Dried Meat", 3, 1.0f));
         if (coopinv::HandbackMerge(h, b, n, &out) != 1 || out.size() != 2 || out[0].qty != 3 || out[1].qty != 1)
             Fail("merge: a part taken during the wait must lower the holder's stack");
-        /* the merged set laid out before anything is removed: the holder's rows at their cells, then this game's at their own
+        /* the merged set laid out before anything is removed: the fixed rows at their cells, then the others at their own
            cell or the first free one (y outer, x inner) */
         {
             std::vector<coopinv::LaySec> secs(1);
@@ -8867,6 +9411,351 @@ void t_t1429_ground_diff()
     if (GoneRowAt(*t, &oNamed, far6.k) != -1) Fail("a GONE of an item elsewhere forgot the row now at its reused address");
     if (GoneRowAt(*t, 0, otherName.k) != -1 || GoneRowAt(*t, &oMine, mine04.k) != -1) Fail("a GONE with no address, or an address with no row, found a row");
     delete t;
+}
+
+/* inventory-049: THE QUICK TRANSFER (right-click, Shift+Right-Click) on a box another game writes - the click's shape and the request
+   it becomes (rcgive::ClickShape, QuickRequestOf, over the drain's own Decide / PieceRoad), the click's gate (ClickGate: a click there
+   that cannot be recorded never moves), and the row that cannot be a request put back (DroppedRowBack, and Decide's kBack road). */
+void t_inv049_quick_transfer()
+{
+    /* 1. the shape: our character -> their box is a GIVE, their box -> our character a TAKE; two windows neither or both ours: not this road */
+    if (rcgive::ClickShape(1, 0) != rcgive::kQsGive || rcgive::ClickShape(0, 1) != rcgive::kQsTake) Fail("shape: give / take");
+    if (rcgive::ClickShape(0, 0) != rcgive::kQsNotThisRoad || rcgive::ClickShape(1, 1) != rcgive::kQsNotThisRoad) Fail("shape: neither / both ours");
+    {   /* 2. the request: Shift+Right-Click of 5 steel bars off our stack of 8 into the chest - 5 calls, one row of 5 units; the box shows a
+           new object of 1 then four +1 rises on it (the 527.883 shape). One piece of 5, the record the same: a PAIR, asked as a drag's give */
+        rcgive::Piece pc[8];
+        int count = 0;
+        const unsigned long long bars = 0x579ULL;
+        if (rcgive::AddEntry(pc, &count, 8, bars, 0, 1, 0, 0) != 1) Fail("request: the new object counted");
+        for (int q = 1; q <= 4; ++q)
+            if (rcgive::AddEntry(pc, &count, 8, bars, 2, q + 1, q, 0) != 1) Fail("request: a rise counted");
+        const int same[1] = { 1 };
+        if (count != 1 || pc[0].gain != 5 || rcgive::Decide(5, 5, 0, pc, count, same) != rcgive::kPair) Fail("request: five units, one piece, paired");
+        const rcgive::QuickRequest q = rcgive::QuickRequestOf(rcgive::kQsGive, 0, 5, 5, 1);
+        if (q.dir != 1 || q.road != rcgive::kPrSplit || q.srcOp != 3 || q.units != 5) Fail("request: a give of 5 units off a stack that stays (op 3)");
+        /* the last units of the stack: the object left its cell - the whole object goes */
+        const rcgive::QuickRequest w = rcgive::QuickRequestOf(rcgive::kQsGive, 1, 5, 5, 1);
+        if (w.dir != 1 || w.road != rcgive::kPrWhole || w.srcOp != 1 || w.units != 5) Fail("request: the whole stack (op 1)");
+        /* a TAKE of two cactus onto our stack that held three: only the two gained units are asked for */
+        const rcgive::QuickRequest t = rcgive::QuickRequestOf(rcgive::kQsTake, 1, 5, 2, 1);
+        if (t.dir != 0 || t.road != rcgive::kPrMergedTake || t.units != 2) Fail("request: a take merged onto our stack - its gained units");
+        /* a piece the source cannot take back, or no shape: no request (it goes back) */
+        if (rcgive::QuickRequestOf(rcgive::kQsGive, 0, 5, 5, 0).road != rcgive::kPrNone || rcgive::QuickRequestOf(rcgive::kQsGive, 0, 5, 5, 0).units != 0)
+            Fail("request: not ready - no request");
+        if (rcgive::QuickRequestOf(rcgive::kQsNotThisRoad, 0, 5, 5, 1).road != rcgive::kPrNone) Fail("request: not this road - no request");
+    }
+    /* 3. the gate, before the engine moves anything */
+    {
+        using namespace rcgive;
+        if (ClickGate(1, kQsGive, 1, 1, 1) != kQgGo || ClickGate(1, kQsTake, 1, 1, 1) != kQgGo) Fail("gate: a recorded click on their box goes");
+        if (ClickGate(1, kQsNotThisRoad, 0, 0, 1) != kQgNotThisRoad) Fail("gate: their box and a character this game does not run - not this road (the detour passes it, ClickAct)");
+        if (ClickGate(1, kQsGive, 0, 0, 1) != kQgUnread) Fail("gate: the item could not be read - refused");
+        if (ClickGate(1, kQsGive, 1, 0, 1) != kQgRowFull) Fail("gate: no row left - refused");
+        if (ClickGate(1, kQsGive, 1, 1, 0) != kQgOffMain || ClickGate(1, kQsNotThisRoad, 0, 0, 0) != kQgOffMain) Fail("gate: off the main thread - refused");
+        /* a box this game (or nobody) writes: the old rule, unchanged */
+        if (ClickGate(0, kQsNotThisRoad, 0, 0, 1) != kQgGo || ClickGate(0, kQsGive, 0, 0, 1) != kQgGo) Fail("gate: unchanged - an unrecorded click elsewhere goes");
+        if (ClickGate(0, kQsGive, 1, 0, 1) != kQgRowFull || ClickGate(0, kQsGive, 1, 1, 0) != kQgOffMain || ClickGate(0, kQsNotThisRoad, 0, 0, 0) != kQgGo)
+            Fail("gate: unchanged - the two old refusals");
+        /* the row cap is the gate's: the 33rd unit of one Shift+Right-Click finds its row full */
+        if (RowFull(32, 32) != 1 || ClickGate(1, kQsGive, 1, RowFull(32, 32) != 0 ? 0 : 1, 1) != kQgRowFull) Fail("gate: the 33rd unit is refused");
+        if (std::string(ClickGateName(kQgUnread)).find("could not be read") == std::string::npos) Fail("gate: the refusal says why");
+    }
+    /* 3b. fifth pass: what the detour does with a gate that said no (ClickAct) - only an unrecordable FIRST attempt is refused */
+    {
+        using namespace rcgive;
+        /* shape not ours: pass, never refuse - whatever the gate said, on or off the main thread */
+        if (ClickAct(ClickGate(1, kQsNotThisRoad, 0, 0, 1), 1, kQsNotThisRoad, 0, 0) != kQaPassNotThisRoad
+            || ClickAct(ClickGate(1, kQsNotThisRoad, 0, 0, 0), 1, kQsNotThisRoad, 0, 0) != kQaPassNotThisRoad
+            || ClickAct(ClickGate(1, kQsNotThisRoad, 1, 1, 1), 1, kQsNotThisRoad, 1, 1) == kQaRefuse)
+            Fail("act: not this road - passes, never refused");
+        /* armed 0 with a row already open for the same click: the engine's follow-up call - pass */
+        if (ClickAct(ClickGate(1, kQsTake, 0, 0, 1), 1, kQsTake, 0, 1) != kQaPassRowOpen
+            || ClickAct(ClickGate(1, kQsGive, 0, 0, 1), 1, kQsGive, 0, 1) != kQaPassRowOpen)
+            Fail("act: a follow-up call for a recorded click - passes");
+        /* armed 0, no row, their box, a give or a take: the unrecordable first attempt - refused */
+        if (ClickAct(ClickGate(1, kQsTake, 0, 0, 1), 1, kQsTake, 0, 0) != kQaRefuse
+            || ClickAct(ClickGate(1, kQsGive, 0, 0, 1), 1, kQsGive, 0, 0) != kQaRefuse)
+            Fail("act: an unrecordable first attempt - refused");
+        /* off the main thread / no row left, on a follow-up call for an open row: pass */
+        if (ClickAct(ClickGate(1, kQsGive, 0, 0, 0), 1, kQsGive, 0, 1) != kQaPassRowOpen
+            || ClickAct(kQgRowFull, 1, kQsTake, 0, 1) != kQaPassRowOpen)
+            Fail("act: off main / full on a follow-up call - passes");
+        /* ... but as a first attempt: refused, as before (and a read item whose row is full - the 33rd unit - is a first attempt) */
+        if (ClickAct(ClickGate(1, kQsGive, 1, 1, 0), 1, kQsGive, 1, 0) != kQaRefuse || ClickAct(ClickGate(1, kQsGive, 1, 0, 1), 1, kQsGive, 1, 0) != kQaRefuse
+            || ClickAct(ClickGate(1, kQsGive, 1, 0, 1), 1, kQsGive, 1, 1) != kQaRefuse)
+            Fail("act: off main / full on a first attempt - refused");
+        /* a recorded click goes; a box this game (or nobody) writes keeps the old rule (no pass) */
+        if (ClickAct(ClickGate(1, kQsGive, 1, 1, 1), 1, kQsGive, 1, 1) != kQaGo || ClickAct(ClickGate(0, kQsGive, 0, 0, 1), 0, kQsGive, 0, 0) != kQaGo)
+            Fail("act: a recorded click / an unrecorded click elsewhere goes");
+        if (ClickAct(ClickGate(0, kQsGive, 1, 0, 1), 0, kQsGive, 1, 1) != kQaRefuse || ClickAct(ClickGate(0, kQsGive, 1, 1, 0), 0, kQsGive, 1, 1) != kQaRefuse)
+            Fail("act: unchanged - the two old refusals elsewhere");
+        if (std::string(ClickActName(kQaPassRowOpen)) != "pass: row already open" || std::string(ClickActName(kQaPassNotThisRoad)) != "pass: notThisRoad")
+            Fail("act: the pass line says which branch ran");
+        /* sixth pass: an unreadable window is not "not this road" - unknown, refused on his box, never passed */
+        if (ClickShapeRead(0, 1, 1, 0) != kQsUnreadSide || ClickShapeRead(1, 0, 0, 1) != kQsUnreadSide || ClickShapeRead(0, 0, 0, 0) != kQsUnreadSide)
+            Fail("shape: a window not read is kQsUnreadSide");
+        if (ClickShapeRead(1, 1, 0, 0) != kQsNotThisRoad || ClickShapeRead(1, 1, 1, 0) != kQsGive || ClickShapeRead(1, 1, 0, 1) != kQsTake)
+            Fail("shape: both windows read - ClickShape as before");
+        if (ClickShape(2, 1) != kQsNotThisRoad || ClickShape(0, 7) != kQsTake) Fail("shape: normalized booleans");
+        if (ClickGate(1, kQsUnreadSide, 0, 0, 1) != kQgUnreadSide) Fail("gate: unreadable window and his box - kQgUnreadSide");
+        /* sixth+ pass: an unreadable window is refused only when nothing carries the click. A call that
+           arrives after the click was recorded (rowOpen) is the engine's follow-up and must pass, or
+           the refusal cancels a transfer that is already on its way (fifth pass, "nothing moved"). */
+        if (ClickAct(ClickGate(1, kQsUnreadSide, 0, 0, 1), 1, kQsUnreadSide, 0, 0) != kQaRefuse
+            || ClickAct(ClickGate(1, kQsUnreadSide, 1, 1, 0), 1, kQsUnreadSide, 1, 0) != kQaRefuse)
+            Fail("act: unreadable window, no row open - refused");
+        if (ClickAct(ClickGate(1, kQsUnreadSide, 0, 0, 1), 1, kQsUnreadSide, 0, 1) != kQaPassRowOpen)
+            Fail("act: unreadable window, item gone and a row open - passed (the follow-up call)");
+        if (ClickAct(ClickGate(1, kQsUnreadSide, 1, 1, 1), 1, kQsUnreadSide, 1, 1) != kQaRefuse)
+            Fail("act: unreadable window but an armed call is never a follow-up - refused");
+        if (ClickGate(0, kQsUnreadSide, 0, 0, 1) != kQgGo || ClickGate(0, kQsUnreadSide, 0, 0, 0) != kQgGo
+            || ClickAct(ClickGate(0, kQsUnreadSide, 0, 0, 1), 0, kQsUnreadSide, 0, 0) != kQaGo)
+            Fail("act: unreadable window and no box another game writes - passes (upstream keeps what it did)");
+        if (ClickAct(ClickGate(1, kQsNotThisRoad, 0, 0, 1), 1, kQsNotThisRoad, 0, 0) != kQaPassNotThisRoad)
+            Fail("act: both windows read, not this game's - passes as before");
+        if (QuickRequestOf(kQsUnreadSide, 0, 5, 5, 1).road != kPrNone) Fail("request: an unread window - no request");
+    }
+    /* 4. a request that cannot be formed is put back, never left standing */
+    {
+        using namespace rcgive;
+        if (DroppedRowBack(1, 1, 0, 1, 5) != kDbRaise) Fail("back: a give with nothing in the box - the units go back onto our stack");
+        if (DroppedRowBack(1, 1, 0, 0, 1) != kDbLost) Fail("back: our stack gone and nothing in the box - said lost");
+        if (DroppedRowBack(1, 1, 3, 1, 5) != kDbNone) Fail("back: changes seen in the box - their own road (not raised twice)");
+        if (DroppedRowBack(0, 1, 0, 1, 5) != kDbNone || DroppedRowBack(1, 1, 0, 1, 0) != kDbNone || DroppedRowBack(0, 0, 0, 1, 5) != kDbNone)
+            Fail("back: a box this game writes, no units - nothing");
+        /* fourth pass: a take that is not a request does not stand either (the asymmetry was the bug) */
+        if (DroppedRowBack(1, 0, 0, 0, 5) != kDbReask || DroppedTakeBack(1, 0) != kDbReask)
+            Fail("back: a take whose units never rang on our character - this copy of the box is undone (re-read from its writer)");
+        if (DroppedRowBack(1, 0, 1, 0, 5) != kDbStands || DroppedTakeBack(1, 1) != kDbStands)
+            Fail("back: a take whose units are on our character with no request - said as standing (ERROR), never silent");
+        if (DroppedTakeBack(0, 1) != kDbNone || DroppedTakeBack(0, 0) != kDbNone) Fail("back: a take from a box this game writes - its own road");
+        /* inside a pack, or a count that does not add up (a split the row did not see): the drain's back road, not a request */
+        Piece pc[4];
+        int count = 0, uncounted = 0;
+        if (AddEntry(pc, &count, 4, 0x10ULL, 0, 5, 0, 1) == 0) ++uncounted;
+        else Fail("back: a gain inside a pack is not listed");
+        if (Decide(5, 1, uncounted, pc, count, 0) != kBack) Fail("back: a pack half - back");
+        count = 0;
+        AddEntry(pc, &count, 4, 0x11ULL, 0, 3, 0, 0);
+        const int same[1] = { 1 };
+        if (Decide(5, 1, 0, pc, count, same) != kBack) Fail("back: 3 of 5 units seen - back");
+        const int other[1] = { 0 };
+        if (Decide(3, 1, 0, pc, count, other) != kBack) Fail("back: another record in the destination - back");
+    }
+    /* 5. fourth pass: the take's own request carries the box's removal (the cactus) */
+    {
+        using namespace rcgive;
+        /* a take with a live request (unanswered, or yes and awaiting the writer's change): the removal rides it */
+        if (TakeRemovalRides(1, 0, 1, 1) != 1) Fail("take: the last unit's removal rides the open take");
+        if (TakeRemovalRides(2, 1, 1, 1) != 1 || TakeRemovalRides(3, 0, 1, 1) != 1) Fail("take: a stack lowered / split off rides the open take");
+        /* no request: the lone arm as before (the click with no request form was refused at the gate, never made) */
+        if (TakeRemovalRides(1, 0, 0, 0) != 0 || TakeRemovalRides(1, 0, 1, 0) != 0) Fail("take: no take of that item on the box - a lone change");
+        if (TakeRemovalRides(0, 0, 1, 1) != 0 || TakeRemovalRides(2, 0, 1, 1) != 0) Fail("take: an add or a rise is not the take's removal");
+        if (ClickGate(1, kQsTake, 0, 1, 1) != kQgUnread || ClickGate(1, kQsTake, 1, 0, 1) != kQgRowFull)
+            Fail("take: a take that cannot be recorded (no request form) is refused before the engine moves it");
+        /* the line budget: one per kind - twenty routine lines never silence a refusal */
+        long long routine = 0, refusals = 0;
+        for (int i = 0; i < 25; ++i) SayNth(++routine);
+        if (SayNth(++refusals) != 1) Fail("budget: the first refusal after 25 routine lines is said");
+        if (SayNth(20) != 1 || SayNth(21) != 0 || SayNth(100) != 1 || SayNth(101) != 0) Fail("budget: first 20, then every 100th");
+    }
+}
+/* inventory-049: A STUCK ASK MUST NOT STARVE A BOX - the row's wall clock (coophold::AskRowStuck) over the silent give-up
+   (AskRowTimer), and the box's record let in at once (coopbrec::BoxLiveStuckRelease over BoxLiveChoice). */
+void t_inv049_stuck_ask()
+{
+    using namespace coophold;
+    const unsigned int cap = kAskOpenCapMs;
+    if (cap < 30000u || cap > 120000u) Fail("clock: the cap is under a minute or two, above a few re-asks");
+    /* 1. the rule */
+    if (AskRowStuck(1, 0, 0, 0, cap - 1, cap) != 0 || AskRowStuck(0, 0, 0, 0, 0, cap) != 0) Fail("clock: under the cap - kept");
+    if (AskRowStuck(1, 0, 0, 0, cap, cap) != 1) Fail("clock: a LAND open the cap - ended");
+    if (AskRowStuck(0, 0, 1, 0, cap, cap) != 1) Fail("clock: a HOLD never granted, item on the cursor - ended (the cursor item goes back)");
+    if (AskRowStuck(0, 1, 1, 0, cap * 10u, cap) != 0) Fail("clock: a granted HOLD still on the player's cursor - kept (the drop lands it)");
+    if (AskRowStuck(0, 1, 0, 0, cap, cap) != 1) Fail("clock: a granted HOLD no longer on the cursor - ended (it had no timer)");
+    /* fourth pass, BLOCKER 1: held on the cursor 45 s, then dropped - the HOLD is granted, off the cursor, its LAND just opened: kept */
+    if (AskRowStuck(0, 1, 0, 1, cap, cap) != 0 || AskRowStuck(0, 1, 0, 1, cap * 10u, cap) != 0) Fail("clock: a granted HOLD whose LAND is open - kept (the LAND has its own clock)");
+    if (AskRowStuck(0, 1, 0, 0, cap, cap) != 1) Fail("clock: granted, no LAND open, not on the cursor, 45 s - ended");
+    if (AskRowStuck(0, 0, 0, 1, cap, cap) != 1) Fail("clock: an ungranted HOLD - landOpen does not keep it");
+    if (AskRowStuck(1, 0, 0, 1, cap, cap) != 1) Fail("clock: a LAND open the cap - ended (landOpen is a HOLD's exception only)");
+    /* fourth pass, BLOCKER 2: the age is wrap-safe - a row opened one tick after the sweep read `now` is 0 s old, not 49 days */
+    if (AskOpenMs(1, 1001u, 1000u) != 0u || AskRowStuck(1, 0, 0, 0, AskOpenMs(1, 1001u, 1000u), cap) != 0) Fail("clock: a row opened one tick ahead of now - not stuck");
+    if (AskOpenMs(1, 0xFFFFFFF0u, 0xFFFFFFF0u) != 0u || AskRowStuck(0, 0, 0, 0, AskOpenMs(1, 0xFFFFFFF0u, 0xFFFFFFF0u), cap) != 0) Fail("clock: opened this tick - not stuck");
+    if (AskOpenMs(1, 0u, 0u) != 0u || AskOpenMs(1, 0u, cap) != cap) Fail("clock: an openedAt of 0 is a real reading (no clamp)");
+    if (AskOpenMs(0, 0u, cap * 3u) != 0u) Fail("clock: a row whose clock never started - 0");
+    if (AskOpenMs(1, 0xFFFFFF00u, 0xFFFFFF00u + cap) != cap) Fail("clock: across the GetTickCount wrap - the true age");
+    /* 2. a writer that answers busy on every re-ask: `silent` is reset at each answer, so the silent give-up never comes; the clock does */
+    {
+        const unsigned int every = 3000u;
+        int silent = 0, gaveUp = 0, ended = 0;
+        unsigned int t = 0;
+        for (int step = 0; step < 200 && gaveUp == 0 && ended == 0; ++step)
+        {
+            t += every;
+            const int a = AskRowTimer(1, 0, 0, 0, 1, silent, kSilentAskCap);
+            if (a == kAtGiveUp) gaveUp = 1;
+            ++silent;      /* re-asked ... */
+            silent = 0;    /* ... and answered busy */
+            if (AskRowStuck(1, 0, 0, 0, t, cap) != 0) ended = 1;
+        }
+        if (gaveUp != 0) Fail("clock: the silent give-up fired on a row that is answered");
+        if (ended == 0 || t < cap || t > cap + every) Fail("clock: the busy-answered LAND ends at the cap");
+    }
+    /* 3. the Iron Refinery IV: this game's box gen 151, the writer's record gen 168 held request-open, then after-request */
+    {
+        using namespace coopbrec;
+        if (BoxLiveChoice(1, 151u, 168u, 1, 0, 0, 0, 0) != kBlvHoldRequest) Fail("box: an open ask holds the record");
+        if (BoxLiveChoice(1, 151u, 168u, 0, 0, 0, BoxLiveAfterRequest(1, 168u, 168u, 500u), 0) != kBlvHoldAfterRequest) Fail("box: just after, it waits");
+        if (BoxLiveStuckRelease(1, 0) != 1) Fail("box: the stuck ask ended, none open - released");
+        if (BoxLiveStuckRelease(1, 1) != 0) Fail("box: another ask open now - its ordinary hold stands");
+        if (BoxLiveStuckRelease(0, 0) != 0) Fail("box: nothing ended by the clock - the ordinary wait stands");
+        const int rel = BoxLiveStuckRelease(1, 0);
+        const int open = (rel != 0) ? 0 : 1;
+        const int after = (rel != 0) ? 0 : BoxLiveAfterRequest(1, 168u, 168u, 500u);
+        if (BoxLiveChoice(1, 151u, 168u, open, 0, 0, after, 0) != kBlvApply) Fail("box: released - the writer's record goes in");
+        /* the other holds are untouched by the release */
+        if (BoxLiveChoice(1, 151u, 168u, open, 1, 0, after, 0) != kBlvHoldPending || BoxLiveChoice(1, 151u, 168u, open, 0, 1, after, 0) != kBlvHoldCursor)
+            Fail("box: a pending move / a cursor item still holds it");
+    }
+}
+/* inventory-049 seventh pass: A WORN PACK IS A WINDOW THIS GAME CAN OWN (rcgive::PackSideOf, PackPieceCounts, the click's shape and gate
+   with the pack read as its character's side), and A BOX MUST NOT FLICKER WHILE OUR OWN QUICK TRANSFER IS IN FLIGHT (rcgive::QuickRowHolds /
+   QuickRowEnd feeding coopbrec::BoxLiveChoice's request-open hold, then BoxLiveAfterRequest). */
+void t_inv049_pack_and_hold()
+{
+    using namespace rcgive;
+    /* 1. the pack's case */
+    if (PackSideOf(1, 1, 1, 0, 0) != kPkChar) Fail("pack: on a character - that character's side");
+    if (PackSideOf(1, 0, 0, 0, 0) != kPkUnparented || PackSideOf(1, 0, 1, 0, 0) != kPkUnparented)
+        Fail("pack: in no inventory (on the ground, filled on a copy before placement) - unparented, whatever else reads");
+    if (PackSideOf(1, 1, 0, 1, 0) != kPkInPack) Fail("pack: inside another pack - named as nested");
+    if (PackSideOf(1, 1, 1, 0, 1) != kPkInBox) Fail("pack: inside a box - not a character's");
+    if (PackSideOf(1, 1, 0, 0, 0) != kPkNoParent) Fail("pack: nothing holds it - no parent");
+    if (PackSideOf(0, 1, 1, 0, 0) != kPkOffMain) Fail("pack: off the main thread - not walked");
+    {
+        const int all[] = { kPkChar, kPkUnparented, kPkInPack, kPkInBox, kPkNoParent, kPkOffMain, kPkNotPack };
+        for (int i = 0; i < 7; ++i) if (std::string(PackSideName(all[i])) == "?") Fail("pack: every case has a name for the refusal line");
+        if (std::string(PackSideName(kPkUnparented)).find("ground") == std::string::npos) Fail("pack: the unparented case says the ground");
+    }
+    /* 2. the click, with the pack read as its wearer's side (srcRead/dstRead 1, the wearer's uid deciding ours) */
+    {
+        /* our character's pack -> his box: a GIVE (source section and cell: the pack's, e.g. backpack_content 5,7) */
+        const int give = ClickShapeRead(1, 1, 1, 0);
+        if (give != kQsGive) Fail("pack click: our pack -> his box is a give");
+        if (ClickAct(ClickGate(1, give, 1, 1, 1), 1, give, 1, 0) != kQaGo) Fail("pack click: the give goes (recorded)");
+        /* his box -> our character's pack: a TAKE */
+        const int take = ClickShapeRead(1, 1, 0, 1);
+        if (take != kQsTake) Fail("pack click: his box -> our pack is a take");
+        if (ClickAct(ClickGate(1, take, 1, 1, 1), 1, take, 1, 0) != kQaGo) Fail("pack click: the take goes (recorded)");
+        /* the engine's follow-up call of the same shift-click (the item is gone): passes on the open row */
+        if (ClickAct(ClickGate(1, give, 0, 1, 1), 1, give, 0, 1) != kQaPassRowOpen) Fail("pack click: a follow-up call passes on its row");
+        /* a pack that names no character (unparented, nested, in a box): unread - refused on his box, as the sixth pass */
+        const int un = ClickShapeRead(0, 1, 0, 0);
+        if (un != kQsUnreadSide || ClickAct(ClickGate(1, un, 1, 1, 1), 1, un, 1, 0) != kQaRefuse) Fail("pack click: a pack with no parent is refused");
+        if (ClickAct(ClickGate(0, un, 1, 1, 1), 0, un, 1, 0) != kQaGo) Fail("pack click: no box another game writes - goes as before");
+        /* a pack worn by a character this game does not run, against his box: both read, neither ours - not this road (passes) */
+        const int none = ClickShapeRead(1, 1, 0, 0);
+        if (none != kQsNotThisRoad || ClickAct(ClickGate(1, none, 1, 1, 1), 1, none, 1, 0) != kQaPassNotThisRoad) Fail("pack click: their pack - not ours");
+    }
+    /* 3. a take of 3 units into our pack: the changes inside THAT pack are the click's pieces, a change in another pack is not */
+    {
+        if (PackPieceCounts(0, 0, 0) != 1 || PackPieceCounts(0, 1, 0) != 1) Fail("pieces: a change outside any pack counts as before");
+        if (PackPieceCounts(1, 1, 1) != 1) Fail("pieces: a change inside the row's own pack counts");
+        if (PackPieceCounts(1, 1, 0) != 0) Fail("pieces: a change inside another pack of the same character - not counted (back road)");
+        if (PackPieceCounts(1, 0, 0) != 0) Fail("pieces: a pack change against a character's own window - not counted, as before");
+        if (PackPieceCounts(2, 1, 1) != 0 || PackPieceCounts(2, 2, 1) != 0) Fail("pieces: two levels down - never counted");
+        Piece pc[4];
+        int count = 0;
+        const unsigned long long obj = 0x88ULL;
+        if (AddEntry(pc, &count, 4, obj, 0, 3, 0, PackPieceCounts(1, 1, 1) != 0 ? 0 : 1) != 1) Fail("pieces: the pack's new object counted");
+        const int same[1] = { 1 };
+        if (count != 1 || Decide(3, 1, 0, pc, count, same) != kPair) Fail("pieces: the take into our pack is paired (a request, not the back road)");
+        int c2 = 0;
+        if (AddEntry(pc, &c2, 4, obj, 0, 3, 0, PackPieceCounts(1, 1, 0) != 0 ? 0 : 1) != 0) Fail("pieces: another pack's object is not counted");
+    }
+    /* 4. the hold: a quick transfer on his box, from the click to the answer */
+    {
+        if (QuickRowHolds(kQoRecorded, 0, 0u) != 1 || QuickRowHolds(kQoRecorded, 0, kQoRecordedCapMs - 1u) != 1) Fail("hold: a recorded row holds");
+        if (QuickRowHolds(kQoSent, 1, 2000u) != 1) Fail("hold: a sent row with its request open holds");
+        if (QuickRowHolds(kQoSent, 0, 2000u) != 0 || QuickRowEnd(kQoSent, 0, 2000u) != kQoAnswered) Fail("hold: the answer releases it");
+        if (QuickRowHolds(kQoRecorded, 0, kQoRecordedCapMs) != 0 || QuickRowEnd(kQoRecorded, 0, kQoRecordedCapMs) != kQoCapped)
+            Fail("hold: a recorded row never drained ends by the clock");
+        if (QuickRowHolds(kQoSent, 1, kQoSentCapMs) != 0 || QuickRowEnd(kQoSent, 1, kQoSentCapMs) != kQoCapped) Fail("hold: a sent row never answered ends by the clock");
+        if (QuickRowHolds(kQoFree, 1, 0u) != 0 || QuickRowEnd(kQoFree, 0, 0u) != kQoGone) Fail("hold: nothing in flight - no hold");
+        if (kQoSentCapMs <= 10000u) Fail("hold: the sent cap outlives the request table's 10 s lapse");
+        using namespace coopbrec;
+        /* the log's box: this game's copy gen 41 (our give shown), the writer's record gen 42 (without the item) arrives mid-flight */
+        if (BoxLiveChoice(1, 41u, 42u, QuickRowHolds(kQoRecorded, 0, 50u), 0, 0, 0, 0) != kBlvHoldRequest) Fail("hold: recorded - the record waits (request-open)");
+        if (BoxLiveChoice(1, 41u, 42u, QuickRowHolds(kQoSent, 1, 1300u), 0, 0, 0, 0) != kBlvHoldRequest) Fail("hold: sent - the record waits (request-open)");
+        /* the answer lands: the request-open hold is off; gen 42 was kept while it was open (openGen 42), so it waits for a newer one ... */
+        const int open = QuickRowHolds(kQoSent, 0, 3600u);
+        if (BoxLiveChoice(1, 41u, 42u, open, 0, 0, BoxLiveAfterRequest(1, 42u, 42u, 100u), 0) != kBlvHoldAfterRequest) Fail("hold: after the answer, the stale record waits");
+        /* ... and the writer's record after it served the request goes in */
+        if (BoxLiveChoice(1, 41u, 45u, open, 0, 0, BoxLiveAfterRequest(1, 45u, 42u, 1500u), 0) != kBlvApply) Fail("hold: released - the newer record applies");
+        /* a box we merely mirror, nothing in flight: applies as now */
+        if (BoxLiveChoice(1, 41u, 42u, QuickRowHolds(kQoFree, 0, 0u), 0, 0, BoxLiveAfterRequest(0, 42u, 0u, 0u), 0) != kBlvApply) Fail("hold: nothing open - applies");
+    }
+    /* 5. eighth pass: the hold ends on the RECORD, not on the answer (QuickAnsweredNext / QuickRecordShows / QuickAwaitEnd) */
+    {
+        /* answered: a yes waits for the record; every request refused ends at the answer; a lapse (neither) waits too */
+        if (QuickAnsweredNext(1, 1, 1, 0) != kQoAwait || QuickAnsweredNext(1, 1, 0, 0) != kQoAwait)
+            Fail("await: a give with a yes (or no answer yet) waits for the record");
+        if (QuickAnsweredNext(1, 0, 1, 0) != kQoFree)
+            Fail("await: a give with NOTHING shown (a merge onto a stack already in the box) ends at its answer");
+        if (QuickAnsweredNext(0, 1, 1, 0) != kQoFree || QuickAnsweredNext(0, 1, 0, 0) != kQoFree)
+            Fail("await: a TAKE ends at its answer - the units have already left this game's copy");
+        if (QuickAnsweredNext(1, 1, 0, 1) != kQoFree || QuickAnsweredNext(1, 1, 0, 3) != kQoFree) Fail("await: every request refused - ends at the answer");
+        if (QuickAnsweredNext(1, 0, 0, 0) != kQoFree) Fail("await: an unshown give with a lapse ends at the answer");
+        if (QuickAnsweredNext(0, 0, 1, 0) != kQoFree) Fail("await: a take has no shown copy and still ends at the answer");
+        if (QuickAnsweredNext(1, 2, 1, 1) != kQoAwait) Fail("await: a shown give with a yes and a refusal still waits");
+        if (QuickRowHolds(kQoAwait, 0, 100u) != 0 || QuickRowHolds(kQoAwait, 1, 100u) != 0) Fail("await: not request-open (held=after-request instead)");
+        /* the log: the box held 5 of '580-gamedata.base' (record gen 70), we gave 5 - the record must hold 10 */
+        if (QuickRecordShows(1, 1, 5, 5, 5) != 0) Fail("await: answered + record unchanged - does not show it");
+        if (QuickAwaitEnd(QuickRecordShows(1, 1, 5, 5, 5), 1, 60u, 1400u) != kQoHolds) Fail("await: answered + record unchanged - still holds");
+        if (QuickRecordShows(1, 1, 5, 9, 5) != 0) Fail("await: a record with only part of the units does not show it");
+        if (QuickRecordShows(1, 1, 5, 10, 5) != 1 || QuickRecordShows(1, 1, 5, 12, 5) != 1) Fail("await: the record holds the units - shows it");
+        if (QuickAwaitEnd(QuickRecordShows(1, 1, 5, 10, 5), 1, 1300u, 2700u) != kQoShown) Fail("await: answered + record shows the change - releases");
+        /* a take of 3 off 7: shown at 4 or below, never below 0 */
+        if (QuickRecordShows(0, 1, 7, 7, 3) != 0 || QuickRecordShows(0, 1, 7, 5, 3) != 0) Fail("await: a take not yet in the record");
+        if (QuickRecordShows(0, 1, 7, 4, 3) != 1 || QuickRecordShows(0, 1, 2, 0, 3) != 1) Fail("await: a take in the record (clamped at 0)");
+        /* nothing kept to compare with: the first record goes in (the old rule); nothing asked: nothing to wait for */
+        if (QuickRecordShows(1, 0, 0, 0, 5) != 1 || QuickRecordShows(1, 1, 5, 5, 0) != 1) Fail("await: no base / no units - the record goes in");
+        /* the grace: a change the writer refused outright (or never applies) does not hold the box for long */
+        if (QuickAwaitEnd(0, 0, kQoAwaitGraceMs - 1u, 3000u) != kQoHolds) Fail("await: inside the grace - holds");
+        if (QuickAwaitEnd(0, 0, kQoAwaitGraceMs, 5000u) != kQoGrace) Fail("await: answered + grace gone - releases");
+        if (QuickAwaitEnd(0, 1, 100u, kQoSentCapMs) != kQoCapped || QuickAwaitEnd(1, 1, 100u, kQoSentCapMs) != kQoCapped) Fail("await: the 15 s cap is absolute");
+        if (kQoAwaitGraceMs >= 10000u || kQoAwaitGraceMs == 0u) Fail("await: the grace stays under the request table's 10 s lapse");
+        /* the reaper keeps an awaiting row only inside the grace and the cap */
+        if (QuickRowLive(kQoAwait, 1, 2000u, kQoAwaitGraceMs) != 1 || QuickRowLive(kQoAwait, 1, kQoSentCapMs, 0u) != 0)
+            Fail("await: an all-yes row is not cut at the grace, by the hold or by the sweep");
+        if (QuickRowLive(kQoAwait, 0, 2000u, 100u) != 1 || QuickRowLive(kQoAwait, 0, 2000u, kQoAwaitGraceMs) != 0 || QuickRowLive(kQoAwait, 0, kQoSentCapMs, 0u) != 0)
+            Fail("await: the reaper's test");
+        if (QuickRowLive(kQoRecorded, 0, kQoRecordedCapMs - 1u, 0u) != 1 || QuickRowLive(kQoSent, 0, kQoSentCapMs, 0u) != 0 || QuickRowLive(kQoFree, 0, 0u, 0u) != 0)
+            Fail("await: the reaper keeps the seventh pass's caps");
+        /* through the live apply: the log's 113.92 record (gen 71, still 5) arrives after the answer, above every generation kept while
+           the request was open (openGen 70) - the after-request rule alone lets it in (the vanish); the await holds it */
+        using namespace coopbrec;
+        const int after71 = BoxLiveAfterRequest(1, 71u, 70u, 60u);
+        if (after71 != 0) Fail("await: (the case) the after-request rule alone would let gen 71 in");
+        const int await71 = (QuickAwaitEnd(QuickRecordShows(1, 1, 5, 5, 5), 1, 60u, 120u) == kQoHolds) ? 1 : 0;
+        if (BoxLiveChoice(1, 69u, 71u, 0, 0, 0, (after71 != 0 || await71 != 0) ? 1 : 0, 0) != kBlvHoldAfterRequest)
+            Fail("await: gen 71 without the item waits (held=after-request)");
+        /* 115.22: gen 72 with the item - shown, released, applied */
+        const int await72 = (QuickAwaitEnd(QuickRecordShows(1, 1, 5, 10, 5), 1, 1300u, 1360u) == kQoHolds) ? 1 : 0;
+        if (await72 != 0 || BoxLiveChoice(1, 69u, 72u, 0, 0, 0, (BoxLiveAfterRequest(1, 72u, 70u, 1300u) != 0 || await72 != 0) ? 1 : 0, 0) != kBlvApply)
+            Fail("await: gen 72 with the item applies");
+    }
+    /* 6. eighth pass: the cell is not invented here (QuickCellRule) */
+    {
+        if (QuickCellRule(1, 1, 1, 1) != kQcShown) Fail("cell: a new object, not a pack, our copy current, copy made - shown at the named cell");
+        if (QuickCellRule(0, 1, 1, 1) != kQcRise) Fail("cell: units onto his stack - not shown (the writer builds its own stack)");
+        if (QuickCellRule(1, 0, 1, 1) != kQcPack) Fail("cell: a pack - not shown");
+        if (QuickCellRule(1, 1, 0, 1) != kQcBehind) Fail("cell: our copy behind the writer's newest record - not shown");
+        if (QuickCellRule(1, 1, 1, 0) != kQcNotMade) Fail("cell: no copy made or placed - not shown");
+        const int all[] = { kQcShown, kQcRise, kQcPack, kQcBehind, kQcNotMade };
+        for (int i = 0; i < 5; ++i) if (std::string(QuickCellName(all[i])) == "?") Fail("cell: every case has a name for its line");
+        if (std::string(QuickCellName(kQcShown)).find("names") == std::string::npos) Fail("cell: the shown case says the request's cell");
+    }
 }
 
 }   /* namespace suite */
